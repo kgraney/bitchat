@@ -1,7 +1,7 @@
+import BitChatCore
 import BitNostrCore
 import BitSecp256k1
 import Foundation
-import Security
 
 /// Nostr Event structure
 struct NostrEvent: Codable, Sendable {
@@ -27,6 +27,16 @@ struct NostrEvent: Codable, Sendable {
         self.content = content
         self.sig = nil
         self.id = "" // Will be set during signing
+    }
+
+    init(coreEvent: BitChatCore.NostrEvent) {
+        self.id = coreEvent.id
+        self.pubkey = coreEvent.pubkey
+        self.created_at = Int(coreEvent.createdAt)
+        self.kind = Int(coreEvent.kind)
+        self.tags = coreEvent.tags
+        self.content = coreEvent.content
+        self.sig = coreEvent.sig
     }
     
     init(from dict: [String: Any]) throws {
@@ -64,7 +74,24 @@ struct NostrEvent: Codable, Sendable {
     
     /// Returns a copy with its NIP-01 `id` computed and `sig` cleared (used for unsigned NIP-17 rumors).
     func withComputedEventId() throws -> NostrEvent {
-        let (eventId, _) = calculateEventId()
+        guard let eventKind = UInt32(exactly: kind) else {
+            throw NostrError.invalidEvent
+        }
+        let coreEvent = BitChatCore.NostrEvent(
+            id: "",
+            pubkey: pubkey,
+            createdAt: Int64(created_at),
+            kind: eventKind,
+            tags: tags,
+            content: content,
+            sig: nil
+        )
+        let eventId: String
+        do {
+            eventId = try BitChatCore.nostrComputeEventId(event: coreEvent)
+        } catch {
+            throw NostrError.invalidEvent
+        }
         var copy = self
         copy.id = eventId
         copy.sig = nil
@@ -72,24 +99,32 @@ struct NostrEvent: Codable, Sendable {
     }
 
     func sign(with key: BitSecp256k1.SchnorrPrivateKey) throws -> NostrEvent {
-        let (eventId, eventIdHash) = calculateEventId()
-
-        // Sign with Schnorr (BIP-340)
-        let messageBytes = [UInt8](eventIdHash)
-        var auxRand = [UInt8](repeating: 0, count: 32)
-        let auxStatus = auxRand.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
+        guard let eventKind = UInt32(exactly: kind) else {
+            throw NostrError.invalidEvent
         }
-        guard auxStatus == errSecSuccess else {
+        var privateKeyData = key.dataRepresentation
+        defer { NostrEventCrypto.zeroize(&privateKeyData) }
+        let coreUnsigned = BitChatCore.NostrEvent(
+            id: "",
+            pubkey: pubkey,
+            createdAt: Int64(created_at),
+            kind: eventKind,
+            tags: tags,
+            content: content,
+            sig: nil
+        )
+        let coreSigned: BitChatCore.NostrEvent
+        do {
+            coreSigned = try BitChatCore.nostrSignEvent(
+                event: coreUnsigned,
+                privateKeyHex: NostrEventCrypto.lowercaseHex(privateKeyData)
+            )
+        } catch {
             throw NostrError.cryptographicFailure
         }
-        let schnorrSignature = try key.sign(message: messageBytes, auxiliaryRand: auxRand)
-
-        let signatureHex = schnorrSignature.hexEncodedString()
-
         var signed = self
-        signed.id = eventId
-        signed.sig = signatureHex
+        signed.id = coreSigned.id
+        signed.sig = coreSigned.sig
         return signed
     }
 
@@ -119,17 +154,6 @@ struct NostrEvent: Codable, Sendable {
             content: content,
             signatureData: sigData
         )
-    }
-
-    private func calculateEventId() -> (String, Data) {
-        let computed = NostrEventCrypto.computeEventID(
-            pubkey: pubkey,
-            createdAt: created_at,
-            kind: kind,
-            tags: tags,
-            content: content
-        )
-        return (computed.idHex, computed.digest)
     }
 
     func jsonString() throws -> String {

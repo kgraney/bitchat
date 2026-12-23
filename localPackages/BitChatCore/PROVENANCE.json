@@ -1,0 +1,20 @@
+{
+  "artifact": "bitchat-core-apple",
+  "cargo_lock_sha256": "ea56be192357196351fba87fc5b7c1a5249677e71728ed793f2bc94ce959892e",
+  "git_commit": "f64e62f52e91b9b528523433d8f8d2f914afb6a6",
+  "git_dirty_files": 0,
+  "source_date_epoch": 1764460800,
+  "targets": [
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin"
+  ],
+  "toolchain": {
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "xcode": "Xcode 26.6 Build version 17F113"
+  },
+  "version": "0.1.0"
+}

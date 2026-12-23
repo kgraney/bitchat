@@ -1,5 +1,6 @@
-import Foundation
+import BitChatCore
 import BitFoundation
+import Foundation
 
 // MARK: - BitChat-over-Nostr Adapter
 
@@ -9,34 +10,20 @@ struct NostrEmbeddedBitChat {
         if recipientPeerID.isGeoDM {
             return encodePMForNostrNoRecipient(content: content, messageID: messageID, timestamp: timestamp)
         }
-        // TLV-encode the private message. Extended `0x02` encoding is restricted
-        // to Nostr encrypted remote media markers (`[bitchat-media:v1:...]`) so
-        // regular text DMs keep the legacy 255-byte `0x01` limit until older
-        // iOS/Android clients understand `0x02`.
-        let pm = PrivateMessagePacket(messageID: messageID, content: content)
+        guard !messageID.isEmpty,
+              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else {
+            return nil
+        }
         let allowExtended = PrivateMessagePacket.allowsExtendedEncodingOverNostr(content)
-        guard let tlv = pm.encode(allowExtendedContent: allowExtended),
-              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
-
-        // Prefix with NoisePayloadType
-        var payload = Data([NoisePayloadType.privateMessage.rawValue])
-        payload.append(tlv)
-
-        // Determine 8-byte recipient ID to embed
         let recipientID = normalizeRecipientPeerID(recipientPeerID)
-
-        let packet = BitchatPacket(
-            type: MessageType.noiseEncrypted.rawValue,
-            senderID: Data(hexString: senderPeerID.id) ?? Data(),
-            recipientID: Data(hexString: recipientID.id),
-            timestamp: milliseconds,
-            payload: payload,
-            signature: nil,
-            ttl: 7
+        return try? BitChatCore.nostrEncodePmEmbedded(
+            content: content,
+            messageId: messageID,
+            recipientPeerIdHex: recipientID.id,
+            senderPeerIdHex: senderPeerID.id,
+            timestampMillis: milliseconds,
+            allowExtendedContent: allowExtended
         )
-
-        guard let data = packet.toBinaryData() else { return nil }
-        return "bitchat1:" + Base64URLCoding.encode(data)
     }
 
     /// Build a `bitchat1:` base64url-encoded BitChat packet carrying a delivery/read ack for Nostr DMs.
@@ -45,71 +32,39 @@ struct NostrEmbeddedBitChat {
             return encodeAckForNostrNoRecipient(type: type, messageID: messageID)
         }
         guard type == .delivered || type == .readReceipt else { return nil }
-
-        var payload = Data([type.rawValue])
-        payload.append(Data(messageID.utf8))
-
         let recipientID = normalizeRecipientPeerID(recipientPeerID)
-
-        let packet = BitchatPacket(
-            type: MessageType.noiseEncrypted.rawValue,
-            senderID: Data(hexString: senderPeerID.id) ?? Data(),
-            recipientID: Data(hexString: recipientID.id),
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-            payload: payload,
-            signature: nil,
-            ttl: 7
+        return try? BitChatCore.nostrEncodeAckEmbedded(
+            ackType: type.toCore(),
+            messageId: messageID,
+            recipientPeerIdHex: recipientID.id,
+            senderPeerIdHex: senderPeerID.id,
+            timestampMillis: UInt64(Date().timeIntervalSince1970 * 1000)
         )
-
-        guard let data = packet.toBinaryData() else { return nil }
-        return "bitchat1:" + Base64URLCoding.encode(data)
     }
 
     /// Build a `bitchat1:` ACK (delivered/read) without an embedded recipient peer ID (geohash DMs).
-    /// The sender ID is random per envelope; see `unlinkableSenderID()`.
     static func encodeAckForNostrNoRecipient(type: NoisePayloadType, messageID: String) -> String? {
         guard type == .delivered || type == .readReceipt else { return nil }
-
-        var payload = Data([type.rawValue])
-        payload.append(Data(messageID.utf8))
-
-        let packet = BitchatPacket(
-            type: MessageType.noiseEncrypted.rawValue,
-            senderID: unlinkableSenderID(),
-            recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-            payload: payload,
-            signature: nil,
-            ttl: 7
+        return try? BitChatCore.nostrEncodeAckEmbeddedNoRecipient(
+            ackType: type.toCore(),
+            messageId: messageID,
+            timestampMillis: UInt64(Date().timeIntervalSince1970 * 1000)
         )
-
-        guard let data = packet.toBinaryData() else { return nil }
-        return "bitchat1:" + Base64URLCoding.encode(data)
     }
 
     /// Build a `bitchat1:` payload without an embedded recipient peer ID (used for geohash DMs).
-    /// The sender ID is random per envelope; see `unlinkableSenderID()`.
     static func encodePMForNostrNoRecipient(content: String, messageID: String, timestamp: Date = Date()) -> String? {
-        let pm = PrivateMessagePacket(messageID: messageID, content: content)
+        guard !messageID.isEmpty,
+              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else {
+            return nil
+        }
         let allowExtended = PrivateMessagePacket.allowsExtendedEncodingOverNostr(content)
-        guard let tlv = pm.encode(allowExtendedContent: allowExtended),
-              let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
-
-        var payload = Data([NoisePayloadType.privateMessage.rawValue])
-        payload.append(tlv)
-
-        let packet = BitchatPacket(
-            type: MessageType.noiseEncrypted.rawValue,
-            senderID: unlinkableSenderID(),
-            recipientID: nil,
-            timestamp: milliseconds,
-            payload: payload,
-            signature: nil,
-            ttl: 7
+        return try? BitChatCore.nostrEncodePmEmbeddedNoRecipient(
+            content: content,
+            messageId: messageID,
+            timestampMillis: milliseconds,
+            allowExtendedContent: allowExtended
         )
-
-        guard let data = packet.toBinaryData() else { return nil }
-        return "bitchat1:" + Base64URLCoding.encode(data)
     }
 
     /// Build a `bitchat1:` base64url-encoded BitChat packet carrying a signed group
@@ -126,7 +81,7 @@ struct NostrEmbeddedBitChat {
         payload.append(rawPayload)
 
         let recipientID = normalizeRecipientPeerID(recipientPeerID)
-        let packet = BitchatPacket(
+        let packet = BitFoundation.BitchatPacket(
             type: MessageType.noiseEncrypted.rawValue,
             senderID: Data(hexString: senderPeerID.id) ?? Data(),
             recipientID: Data(hexString: recipientID.id),
@@ -147,7 +102,7 @@ struct NostrEmbeddedBitChat {
         senderPeerID: PeerID
     ) -> String? {
         let recipientID = normalizeRecipientPeerID(recipientPeerID)
-        let packet = BitchatPacket(
+        let packet = BitFoundation.BitchatPacket(
             type: MessageType.groupMessage.rawValue,
             senderID: Data(hexString: senderPeerID.id) ?? Data(),
             recipientID: Data(hexString: recipientID.id),
@@ -158,18 +113,6 @@ struct NostrEmbeddedBitChat {
         )
         guard let data = packet.toBinaryData() else { return nil }
         return "bitchat1:" + Base64URLCoding.encode(data)
-    }
-
-    /// Sender ID for the recipient-less envelopes above. They go out under a
-    /// per-geohash identity (and as the acks for inbound account DMs), where
-    /// no receiver reads this field: iOS and Android both key these
-    /// conversations on the Nostr sender pubkey. The mesh peer ID must never
-    /// go here: it is the stable Noise fingerprint prefix, so anyone who DMs
-    /// a geohash identity (and gets the automatic DELIVERED ack back) could
-    /// link that persona to the device and to its other geohash personas.
-    /// Fresh random bytes per envelope keep even our own envelopes unlinkable.
-    private static func unlinkableSenderID() -> Data {
-        Data((0..<BinaryProtocol.senderIDSize).map { _ in UInt8.random(in: .min ... .max) })
     }
 
     private static func normalizeRecipientPeerID(_ recipientPeerID: PeerID) -> PeerID {

@@ -1,5 +1,5 @@
+import BitChatCore
 import BitNostrCore
-import BitSecp256k1
 import Compression
 import CryptoKit
 import Foundation
@@ -19,21 +19,37 @@ struct BitNostrCoreTests {
 
     @Test("NIP44v2 conversation key and encrypt/decrypt roundtrip")
     func nip44Roundtrip() throws {
-        let sender = try BitSecp256k1.SchnorrPrivateKey()
-        let recipient = try BitSecp256k1.SchnorrPrivateKey()
+        let sender = try BitChatCore.nostrGenerateKeypair()
+        let recipient = try BitChatCore.nostrGenerateKeypair()
+        let senderPriv = try #require(NostrEventCrypto.hexData(sender.privateKeyHex))
+        let senderPub = try #require(NostrEventCrypto.hexData(sender.publicKeyHex))
+        let recipientPriv = try #require(NostrEventCrypto.hexData(recipient.privateKeyHex))
+        let recipientPub = try #require(NostrEventCrypto.hexData(recipient.publicKeyHex))
         let senderKey = try NIP44v2.conversationKey(
-            privateKey: sender.dataRepresentation,
-            peerXOnlyPublicKey: recipient.xonlyPublicKey
+            privateKey: senderPriv,
+            peerXOnlyPublicKey: recipientPub
         )
         let recipientKey = try NIP44v2.conversationKey(
-            privateKey: recipient.dataRepresentation,
-            peerXOnlyPublicKey: sender.xonlyPublicKey
+            privateKey: recipientPriv,
+            peerXOnlyPublicKey: senderPub
         )
         #expect(senderKey == recipientKey)
         let payload = try NIP44v2.encrypt(plaintext: "hello bitnostrcore", conversationKey: senderKey)
         #expect(NIP44v2.isLikelyNIP44v2Payload(payload))
         let decrypted = try NIP44v2.decrypt(payload: payload, conversationKey: recipientKey)
         #expect(decrypted == "hello bitnostrcore")
+
+        let legacyV2 = try BitChatCore.nostrEncryptLegacyV2(
+            plaintext: "hello legacy v2",
+            senderPrivateKey: senderPriv,
+            recipientXonlyPubkey: recipientPub
+        )
+        let decryptedLegacy = NostrEventCrypto.decryptBitChatLegacyV2(
+            ciphertext: legacyV2,
+            recipientPrivateKey: recipientPriv,
+            senderPubkeyData: senderPub
+        )
+        #expect(decryptedLegacy == "hello legacy v2")
     }
 
     @Test("XChaCha20Poly1305Compat seal and open roundtrip")
@@ -55,8 +71,9 @@ struct BitNostrCoreTests {
 
     @Test("NostrEventCrypto hashes canonical NIP-01 JSON and verifies Schnorr signature")
     func nostrEventIDAndSignature() throws {
-        let key = try BitSecp256k1.SchnorrPrivateKey()
-        let pubHex = NostrEventCrypto.lowercaseHex(key.xonlyPublicKey)
+        let key = try BitChatCore.nostrGenerateKeypair()
+        let pubHex = key.publicKeyHex
+        let pubData = try #require(NostrEventCrypto.hexData(pubHex))
         let tags = [["p", pubHex], ["quote", "hello \"world\"\\line\nnext"]]
         let content = "body with / slash & \"quotes\""
         let createdAt = 1_700_000_000
@@ -69,12 +86,23 @@ struct BitNostrCoreTests {
         )
         #expect(NostrEventCrypto.isLowercaseHex(computed.idHex, expectedUTF8Count: 64))
 
-        let sig = try key.sign(message: [UInt8](computed.digest), auxiliaryRand: [UInt8](repeating: 7, count: 32))
+        let unsigned = BitChatCore.NostrEvent(
+            id: "",
+            pubkey: pubHex,
+            createdAt: Int64(createdAt),
+            kind: 1,
+            tags: tags,
+            content: content,
+            sig: nil
+        )
+        let signed = try BitChatCore.nostrSignEvent(event: unsigned, privateKeyHex: key.privateKeyHex)
+        #expect(signed.id == computed.idHex)
+        let sig = try #require(signed.sig.flatMap(NostrEventCrypto.hexData))
         #expect(
             NostrEventCrypto.verifyEventSignature(
                 idHex: computed.idHex,
                 pubkeyHex: pubHex,
-                pubkeyData: key.xonlyPublicKey,
+                pubkeyData: pubData,
                 createdAt: createdAt,
                 kind: 1,
                 tags: tags,
@@ -86,7 +114,7 @@ struct BitNostrCoreTests {
             !NostrEventCrypto.verifyEventSignature(
                 idHex: computed.idHex,
                 pubkeyHex: pubHex,
-                pubkeyData: key.xonlyPublicKey,
+                pubkeyData: pubData,
                 createdAt: createdAt,
                 kind: 1,
                 tags: tags,

@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Compression
 import Foundation
 import Testing
 @testable import BitFoundation
@@ -168,7 +169,19 @@ struct PacketPayloadLimitsTests {
     /// Manually builds a v2 compressed frame whose compressed ratio far exceeds
     /// the media deflate cap (simulating an attacker-crafted ~1 KB -> 1.18 MiB bomb).
     private func craftCompressedBombFrame(type: UInt8, payloadSize: Int) throws -> Data {
-        let compressed = try #require(CompressionUtil.compress(Data(repeating: 0x41, count: payloadSize)))
+        let input = Data(repeating: 0x41, count: payloadSize)
+        var compressed = Data(count: payloadSize)
+        let written = compressed.withUnsafeMutableBytes { dst in
+            input.withUnsafeBytes { src in
+                guard let dstBase = dst.bindMemory(to: UInt8.self).baseAddress,
+                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else {
+                    return 0
+                }
+                return compression_encode_buffer(dstBase, payloadSize, srcBase, payloadSize, nil, COMPRESSION_ZLIB)
+            }
+        }
+        #expect(written > 0)
+        compressed.count = written
         #expect(compressed.count < payloadSize / 100)
         var frame = Data()
         frame.append(2) // version 2

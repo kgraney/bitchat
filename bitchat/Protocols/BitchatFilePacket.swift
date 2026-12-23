@@ -6,9 +6,9 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Foundation
+import BitChatCore
 import BitFoundation
-import BitLogger
+import Foundation
 
 /// TLV payload for Bluetooth mesh file transfers (voice notes, images, generic files).
 /// Mirrors the Android client specification to ensure cross-platform interoperability.
@@ -17,14 +17,6 @@ struct BitchatFilePacket {
     var fileSize: UInt64?
     var mimeType: String?
     var content: Data
-
-    /// Canonical TLV tags defined by the Android implementation.
-    private enum TLVType: UInt8 {
-        case fileName = 0x01
-        case fileSize = 0x02
-        case mimeType = 0x03
-        case content = 0x04
-    }
 
     /// Zero-allocation preflight check matching `encode()` validation rules.
     var canEncode: Bool {
@@ -35,131 +27,30 @@ struct BitchatFilePacket {
         return FileTransferLimits.isValidPayload(content.count)
     }
 
-    /// Encodes the packet using v2 canonical TLVs (4-byte FILE_SIZE, 4-byte CONTENT length).
-    /// Returns `nil` when fields exceed protocol limits (e.g., content > UInt32.max).
+    /// Encodes the packet using v2 canonical TLVs via `BitChatCore`.
+    /// Returns `nil` when fields exceed protocol limits.
     func encode() -> Data? {
         guard canEncode else { return nil }
-        let resolvedSize = fileSize ?? UInt64(content.count)
-
-        let nameData: Data? = {
-            guard let name = fileName, let d = name.data(using: .utf8), d.count <= Int(UInt16.max) else { return nil }
-            return d
-        }()
-        let mimeData: Data? = {
-            guard let mime = mimeType, let d = mime.data(using: .utf8), d.count <= Int(UInt16.max) else { return nil }
-            return d
-        }()
-
-        let capacity = (nameData.map { 3 + $0.count } ?? 0)
-            + 7
-            + (mimeData.map { 3 + $0.count } ?? 0)
-            + 5 + content.count
-        var writer = TLVWriter(lengthWidth: .twoBytes, capacity: capacity)
-
-        if let nameData {
-            writer.append(TLVType.fileName.rawValue, nameData)
-        }
-        writer.append(TLVType.fileSize.rawValue, bigEndian: UInt32(resolvedSize))
-        if let mimeData {
-            writer.append(TLVType.mimeType.rawValue, mimeData)
-        }
-
-        // CONTENT uses a 4-byte BE length per v2 canonical file TLV spec.
-        // Appending through `writer` keeps `writer.data` uniquely referenced (no 1 MB COW copy).
-        writer.appendFourByteLength(TLVType.content.rawValue, content)
-        return writer.data
-    }
-
-    /// Decodes TLV payloads, tolerating legacy encodings (FILE_SIZE len=8, CONTENT len=2) when possible.
-    static func decode(_ data: Data) -> BitchatFilePacket? {
-        var cursor = data.startIndex
-        let end = data.endIndex
-
-        var fileName: String?
-        var fileSize: UInt64?
-        var mimeType: String?
-        var content = Data()
-
-        while cursor < end {
-            let typeRaw = data[cursor]
-            cursor = data.index(after: cursor)
-
-            guard cursor <= end else { return nil }
-            let tlvType = TLVType(rawValue: typeRaw)
-
-            func readBigEndianLength(bytes: Int) -> Int? {
-                guard data.distance(from: cursor, to: end) >= bytes else { return nil }
-                // Use UInt64 to prevent integer overflow during shift operations
-                var result: UInt64 = 0
-                for _ in 0..<bytes {
-                    result = (result << 8) | UInt64(data[cursor])
-                    cursor = data.index(after: cursor)
-                }
-                // Safely convert to Int with overflow check
-                guard result <= Int.max else { return nil }
-                return Int(result)
-            }
-
-            let length: Int?
-            if tlvType == .content {
-                let snapshot = cursor
-                let canonical = readBigEndianLength(bytes: 4)
-                if let canonical = canonical,
-                   canonical <= data.distance(from: cursor, to: end) {
-                    length = canonical
-                } else {
-                    cursor = snapshot
-                    length = readBigEndianLength(bytes: 2)
-                }
-            } else {
-                length = readBigEndianLength(bytes: 2)
-            }
-
-            guard let tlvLength = length, tlvLength >= 0 else { return nil }
-            guard data.distance(from: cursor, to: end) >= tlvLength else { return nil }
-
-            let valueStart = cursor
-            cursor = data.index(cursor, offsetBy: tlvLength)
-            let value = data[valueStart..<cursor]
-
-            switch tlvType {
-            case .fileName:
-                fileName = String(data: Data(value), encoding: .utf8)
-            case .fileSize:
-                if tlvLength == 4 || tlvLength == 8 {
-                    var size: UInt64 = 0
-                    for byte in value {
-                        size = (size << 8) | UInt64(byte)
-                    }
-                    if size > UInt64(FileTransferLimits.maxPayloadBytes) {
-                        return nil
-                    }
-                    fileSize = size
-                }
-            case .mimeType:
-                mimeType = String(data: Data(value), encoding: .utf8)
-            case .content:
-                let proposedSize = content.count + value.count
-                if proposedSize > FileTransferLimits.maxPayloadBytes {
-                    return nil
-                }
-                if content.isEmpty {
-                    content = Data(value)
-                } else {
-                    content.append(contentsOf: value)
-                }
-            case nil:
-                continue
-            }
-        }
-
-        guard !content.isEmpty else { return nil }
-        guard FileTransferLimits.isValidPayload(content.count) else { return nil }
-        return BitchatFilePacket(
+        let core = BitChatCore.FilePacket(
             fileName: fileName,
-            fileSize: fileSize ?? UInt64(content.count),
+            fileSize: fileSize,
             mimeType: mimeType,
             content: content
+        )
+        return try? BitChatCore.encodeFilePacket(packet: core)
+    }
+
+    /// Decodes TLV payloads via `BitChatCore`, tolerating legacy encodings
+    /// (`FILE_SIZE` len=8, `CONTENT` len=2).
+    static func decode(_ data: Data) -> BitchatFilePacket? {
+        guard let decoded = try? BitChatCore.decodeFilePacket(data: data) else {
+            return nil
+        }
+        return BitchatFilePacket(
+            fileName: decoded.fileName,
+            fileSize: decoded.fileSize ?? UInt64(decoded.content.count),
+            mimeType: decoded.mimeType,
+            content: decoded.content
         )
     }
 }

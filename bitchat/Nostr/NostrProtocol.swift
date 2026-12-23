@@ -1,3 +1,4 @@
+import BitChatCore
 import BitNostrCore
 import BitLogger
 import BitSecp256k1
@@ -520,31 +521,15 @@ struct NostrProtocol {
         nickname: String? = nil,
         teleported: Bool = false
     ) throws -> NostrEvent {
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .ephemeralEvent,
-            tags: ephemeralGeohashTags(geohash: geohash, nickname: nickname, teleported: teleported),
-            content: content
+        let coreEvent = try BitChatCore.nostrCreateEphemeralGeohashEvent(
+            content: content,
+            geohash: geohash,
+            senderPrivateKeyHex: NostrEventCrypto.lowercaseHex(senderIdentity.privateKey),
+            nickname: nickname?.trimmedOrNilIfEmpty,
+            teleported: teleported,
+            nowUnixSecs: Int64(Date().timeIntervalSince1970)
         )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
-    }
-
-    /// Tags for a kind-20000 geohash message.
-    private static func ephemeralGeohashTags(
-        geohash: String,
-        nickname: String?,
-        teleported: Bool
-    ) -> [[String]] {
-        var tags = [["g", geohash]]
-        if let nickname = nickname?.trimmedOrNilIfEmpty {
-            tags.append(["n", nickname])
-        }
-        if teleported {
-            tags.append(["t", "teleport"])
-        }
-        return tags
+        return NostrEvent(coreEvent: coreEvent)
     }
 
     /// Create a geohash presence heartbeat (kind 20001)
@@ -553,16 +538,12 @@ struct NostrProtocol {
         geohash: String,
         senderIdentity: NostrIdentity
     ) throws -> NostrEvent {
-        let tags = [["g", geohash]]
-        let event = NostrEvent(
-            pubkey: senderIdentity.publicKeyHex,
-            createdAt: Date(),
-            kind: .geohashPresence,
-            tags: tags,
-            content: ""
+        let coreEvent = try BitChatCore.nostrCreateGeohashPresenceEvent(
+            geohash: geohash,
+            senderPrivateKeyHex: NostrEventCrypto.lowercaseHex(senderIdentity.privateKey),
+            nowUnixSecs: Int64(Date().timeIntervalSince1970)
         )
-        let schnorrKey = try senderIdentity.schnorrSigningKey()
-        return try event.sign(with: schnorrKey)
+        return NostrEvent(coreEvent: coreEvent)
     }
 
     // MARK: - Private Methods

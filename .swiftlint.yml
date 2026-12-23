@@ -10,6 +10,7 @@ excluded:
   - DerivedData
   - build
   - localPackages/*/.build
+  - localPackages/BitChatCore
   - push-gateway/.build
 
 disabled_rules:
