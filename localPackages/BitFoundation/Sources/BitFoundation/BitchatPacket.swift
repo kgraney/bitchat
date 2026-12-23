@@ -6,7 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitChatCore
+internal import BitChatCore
 import struct Foundation.Data
 
 /// Payload encoding observed on the wire when a packet is decoded by `BinaryProtocol`.
@@ -96,7 +96,7 @@ public struct BitchatPacket: Codable, Sendable {
         self.wirePayload = wirePayload
     }
 
-    public init(corePacket: BitChatCore.BitchatPacket) {
+    init(corePacket: BitChatCore.BitchatPacket) {
         let mappedWirePayload: WirePayloadEncoding? = switch corePacket.wirePayload {
         case .uncompressed:
             .uncompressed
@@ -120,7 +120,7 @@ public struct BitchatPacket: Codable, Sendable {
         )
     }
 
-    public func toCorePacket() -> BitChatCore.BitchatPacket {
+    func toCorePacket() -> BitChatCore.BitchatPacket {
         let mappedWirePayload: BitChatCore.WirePayloadEncoding? = switch wirePayload {
         case .uncompressed:
             .uncompressed
@@ -185,6 +185,29 @@ public struct BitchatPacket: Codable, Sendable {
     /// iOS 2.0.0 and 2.1.0 signed; it exists only for some frame sizes.
     public func signingPreimagesForVerification() -> [Data] {
         (try? BitChatCore.signingPreimagesForVerification(packet: toCorePacket())) ?? []
+    }
+
+    /// Sign this packet using a 32-byte Ed25519 signing seed via `BitChatCore`,
+    /// preserving any retained wire payload encoding.
+    public func signed(withEd25519Seed seed: Data) -> BitchatPacket? {
+        guard let coreSigned = try? BitChatCore.cryptoSignPacket(
+            packet: toCorePacket(),
+            ed25519Seed: seed
+        ) else {
+            return nil
+        }
+        var copy = self
+        copy.signature = coreSigned.signature
+        return copy
+    }
+
+    /// Verify this packet's Ed25519 signature via `BitChatCore`, checking all
+    /// accepted canonical signing preimages.
+    public func verifySignature(ed25519PublicKey publicKey: Data) -> Bool {
+        BitChatCore.cryptoVerifyPacketSignature(
+            packet: toCorePacket(),
+            ed25519PublicKey: publicKey
+        )
     }
 
     public static func from(_ data: Data) -> BitchatPacket? {

@@ -569,23 +569,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
     /// Sign a BitchatPacket using the Ed25519 signing key via `BitChatCore`
     func signPacket(_ packet: BitFoundation.BitchatPacket) -> BitFoundation.BitchatPacket? {
-        guard let coreSigned = try? BitChatCore.cryptoSignPacket(
-            packet: packet.toCorePacket(),
-            ed25519Seed: signingSeed
-        ) else {
-            return nil
-        }
-        var signedPacket = packet
-        signedPacket.signature = coreSigned.signature
-        return signedPacket
+        packet.signed(withEd25519Seed: signingSeed)
     }
 
     /// Verify a BitchatPacket signature using the provided Ed25519 public key via `BitChatCore`
     func verifyPacketSignature(_ packet: BitFoundation.BitchatPacket, publicKey: Data) -> Bool {
-        BitChatCore.cryptoVerifyPacketSignature(
-            packet: packet.toCorePacket(),
-            ed25519PublicKey: publicKey
-        )
+        packet.verifySignature(ed25519PublicKey: publicKey)
     }
 
     
