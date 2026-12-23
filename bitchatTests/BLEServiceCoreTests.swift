@@ -742,16 +742,9 @@ struct BLEServiceCoreTests {
             )
         )
 
-        // XX message one may legally carry a payload, so its length is not a
-        // reliable signal that the replacement handshake completed.
-        let unauthenticatedInitiator = NoiseHandshakeState(
-            role: .initiator,
-            pattern: .XX,
-            keychain: MockKeychain()
-        )
-        let replacementMessage1 = try unauthenticatedInitiator.writeMessage(
-            payload: Data([0xA5])
-        )
+        // XX message one may legally carry a payload (32-byte ephemeral key + payload),
+        // so its length is not a reliable signal that the replacement handshake completed.
+        let replacementMessage1 = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation + Data([0xA5])
         #expect(
             replacementMessage1.count
                 > NoiseSecurityConstants.xxInitialMessageSize

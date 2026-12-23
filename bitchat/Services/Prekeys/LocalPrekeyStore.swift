@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import func BitChatCore.cryptoValidateX25519PublicKey
 import BitFoundation
 import BitLogger
 import CryptoKit
@@ -246,7 +247,7 @@ final class LocalPrekeyStore {
             guard seenIDs.insert(record.id).inserted,
                   record.privateKey.count == PrekeyBundle.keyLength,
                   let privateKey = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: record.privateKey),
-                  (try? NoiseHandshakeState.validatePublicKey(privateKey.publicKey.rawRepresentation)) != nil else {
+                  cryptoValidateX25519PublicKey(publicKey: privateKey.publicKey.rawRepresentation) else {
                 return nil
             }
         }

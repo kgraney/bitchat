@@ -1,3 +1,4 @@
+import func BitChatCore.nostrDefaultDmRelays
 import BitLogger
 import Combine
 import Foundation
@@ -59,13 +60,7 @@ final class NostrRelayManager {
 
     // Built-in relays carry private-message envelopes, so avoid relays known to
     // reject the kinds they use.
-    nonisolated static let builtInRelays = [
-        "wss://relay.damus.io",
-        "wss://nos.lol",
-        "wss://relay.primal.net",
-        "wss://offchain.pub"
-        // For local testing, you can add: "ws://localhost:8080"
-    ]
+    nonisolated static let builtInRelays = nostrDefaultDmRelays()
     /// Exposed so the relay settings UI can reject re-adding a built-in.
     /// `nonisolated` because it is an immutable constant with no actor state.
     nonisolated static let builtInRelayURLs = Set(

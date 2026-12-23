@@ -1,3 +1,4 @@
+import BitChatCore
 import BitFoundation
 import Foundation
 
@@ -106,16 +107,7 @@ struct SyncTypeFlags: OptionSet {
     /// Outer `.fragment` packets are checked separately against their
     /// 13-byte fragment header's `originalType`.
     static func isGossipServedPayloadType(_ rawType: UInt8) -> Bool {
-        guard let messageType = MessageType(rawValue: rawType) else {
-            return false
-        }
-        switch messageType {
-        case .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage:
-            return true
-        case .leave, .noiseHandshake, .noiseEncrypted, .fragment, .requestSync,
-             .courierEnvelope, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2:
-            return false
-        }
+        BitChatCore.protocolIsGossipSyncableType(packetType: rawType)
     }
 
     init(messageTypes: [MessageType]) {

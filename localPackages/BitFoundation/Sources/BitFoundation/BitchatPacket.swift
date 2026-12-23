@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+internal import BitChatCore
 import struct Foundation.Data
 
 /// Payload encoding observed on the wire when a packet is decoded by `BinaryProtocol`.
@@ -95,6 +96,54 @@ public struct BitchatPacket: Codable, Sendable {
         self.wirePayload = wirePayload
     }
 
+    init(corePacket: BitChatCore.BitchatPacket) {
+        let mappedWirePayload: WirePayloadEncoding? = switch corePacket.wirePayload {
+        case .uncompressed:
+            .uncompressed
+        case .compressed(let bytes):
+            .compressed(bytes)
+        case .none:
+            nil
+        }
+        self.init(
+            type: corePacket.packetType,
+            senderID: corePacket.senderId,
+            recipientID: corePacket.recipientId,
+            timestamp: corePacket.timestamp,
+            payload: corePacket.payload,
+            signature: corePacket.signature,
+            ttl: corePacket.ttl,
+            version: corePacket.version,
+            route: corePacket.route,
+            isRSR: corePacket.isRsr,
+            wirePayload: mappedWirePayload
+        )
+    }
+
+    func toCorePacket() -> BitChatCore.BitchatPacket {
+        let mappedWirePayload: BitChatCore.WirePayloadEncoding? = switch wirePayload {
+        case .uncompressed:
+            .uncompressed
+        case .compressed(let bytes):
+            .compressed(bytes: bytes)
+        case .none:
+            nil
+        }
+        return BitChatCore.BitchatPacket(
+            version: version,
+            packetType: type,
+            senderId: senderID,
+            recipientId: recipientID,
+            timestamp: timestamp,
+            payload: payload,
+            signature: signature,
+            ttl: ttl,
+            route: route,
+            isRsr: isRSR,
+            wirePayload: mappedWirePayload
+        )
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.version = try container.decode(UInt8.self, forKey: .version)
@@ -125,51 +174,42 @@ public struct BitchatPacket: Codable, Sendable {
     public func toBinaryData(padding: Bool = true) -> Data? {
         BinaryProtocol.encode(self, padding: padding)
     }
-    
+
     /// Create binary representation for signing (without signature and TTL fields)
     /// TTL is excluded because it changes during packet relay operations
     public func toBinaryDataForSigning() -> Data? {
-        guard var preimage = unsignedEncoding() else { return nil }
-        MessagePadding.padInPlace(&preimage, toSize: MessagePadding.signingBlockSize(for: preimage.count))
-        return preimage
+        try? BitChatCore.encodePacketForSigning(packet: toCorePacket())
     }
 
     /// Preimages a verifier accepts. The second, padded like the wire, is what
     /// iOS 2.0.0 and 2.1.0 signed; it exists only for some frame sizes.
     public func signingPreimagesForVerification() -> [Data] {
-        guard var preimage = unsignedEncoding() else { return [] }
-        let unpaddedCount = preimage.count
-        let signingSize = MessagePadding.signingBlockSize(for: unpaddedCount)
-        let wireSize = MessagePadding.optimalBlockSize(for: unpaddedCount)
-        if signingSize == wireSize {
-            MessagePadding.padInPlace(&preimage, toSize: signingSize)
-            return [preimage]
-        }
-        var wirePadded = preimage
-        MessagePadding.padInPlace(&preimage, toSize: signingSize)
-        MessagePadding.padInPlace(&wirePadded, toSize: wireSize)
-        return wirePadded.count == preimage.count ? [preimage] : [preimage, wirePadded]
+        (try? BitChatCore.signingPreimagesForVerification(packet: toCorePacket())) ?? []
     }
 
-    private func unsignedEncoding() -> Data? {
-        // Create a copy without signature and with fixed TTL for signing
-        // TTL must be excluded because it changes during relay
-        let unsignedPacket = BitchatPacket(
-            type: type,
-            senderID: senderID,
-            recipientID: recipientID,
-            timestamp: timestamp,
-            payload: payload,
-            signature: nil, // Remove signature for signing
-            ttl: 0, // Use fixed TTL=0 for signing to ensure relay compatibility
-            version: version,
-            route: route,
-            isRSR: false, // RSR flag is mutable and not part of the signature
-            wirePayload: wirePayload // Preserve received wire encoding for verification
-        )
-        return BinaryProtocol.encode(unsignedPacket, padding: false)
+    /// Sign this packet using a 32-byte Ed25519 signing seed via `BitChatCore`,
+    /// preserving any retained wire payload encoding.
+    public func signed(withEd25519Seed seed: Data) -> BitchatPacket? {
+        guard let coreSigned = try? BitChatCore.cryptoSignPacket(
+            packet: toCorePacket(),
+            ed25519Seed: seed
+        ) else {
+            return nil
+        }
+        var copy = self
+        copy.signature = coreSigned.signature
+        return copy
     }
-    
+
+    /// Verify this packet's Ed25519 signature via `BitChatCore`, checking all
+    /// accepted canonical signing preimages.
+    public func verifySignature(ed25519PublicKey publicKey: Data) -> Bool {
+        BitChatCore.cryptoVerifyPacketSignature(
+            packet: toCorePacket(),
+            ed25519PublicKey: publicKey
+        )
+    }
+
     public static func from(_ data: Data) -> BitchatPacket? {
         BinaryProtocol.decode(data)
     }

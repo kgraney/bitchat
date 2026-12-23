@@ -1,15 +1,7 @@
-import BitFoundation
+import BitChatCore
 import Foundation
 
-// REQUEST_SYNC payload TLV (type, length16, value)
-//  - 0x01: P (uint8) — Golomb-Rice parameter
-//  - 0x02: M (uint32, big-endian) — hash range (N * 2^P)
-//  - 0x03: data (opaque) — GR bitstream bytes (MSB-first)
-//  - 0x04: types (SyncTypeFlags) — packet types the filter covers
-//  - 0x05: sinceTimestamp (uint64, big-endian) — filter coverage cursor
-//  - 0x06: fragmentIdFilter (UTF-8) — comma-separated 16-hex-char (8-byte)
-//          fragment stream IDs; restricts the fragment diff to exactly those
-//          streams (targeted resync for stalled reassemblies)
+// REQUEST_SYNC payload TLV (type, length16, value) delegating wire codec to `BitChatCore`.
 struct RequestSyncPacket {
     /// Maximum fragment IDs one 0x06 filter may carry. Each ID encodes as
     /// 16 hex chars plus a comma separator, so the largest encoded value is
@@ -26,24 +18,15 @@ struct RequestSyncPacket {
     /// Encodes 8-byte fragment stream IDs as the 0x06 filter string,
     /// dropping malformed IDs and capping at `maxFragmentIdFilterCount`.
     static func encodeFragmentIdFilter(_ fragmentIDs: [Data]) -> String? {
-        let tokens = fragmentIDs
-            .filter { $0.count == 8 }
-            .prefix(maxFragmentIdFilterCount)
-            .map { $0.hexEncodedString() }
-        guard !tokens.isEmpty else { return nil }
-        return tokens.joined(separator: ",")
+        BitChatCore.encodeFragmentIdFilter(fragmentIds: fragmentIDs)
     }
 
     /// Decodes a 0x06 filter string back into 8-byte fragment stream IDs,
     /// ignoring malformed tokens and capping at `maxFragmentIdFilterCount`.
     static func decodeFragmentIdFilter(_ filter: String?) -> Set<Data>? {
         guard let filter else { return nil }
-        var ids: Set<Data> = []
-        for token in filter.split(separator: ",").prefix(maxFragmentIdFilterCount) {
-            guard token.count == 16, let id = Data(hexString: String(token)) else { continue }
-            ids.insert(id)
-        }
-        return ids.isEmpty ? nil : ids
+        let ids = BitChatCore.decodeFragmentIdFilter(filter: filter)
+        return ids.isEmpty ? nil : Set(ids)
     }
 
     init(p: Int, m: UInt32, data: Data, types: SyncTypeFlags? = nil, sinceTimestamp: UInt64? = nil, fragmentIdFilter: String? = nil) {
@@ -56,65 +39,38 @@ struct RequestSyncPacket {
     }
 
     func encode() -> Data {
-        var writer = TLVWriter(lengthWidth: .twoBytes)
-        writer.append(0x01, byte: UInt8(p & 0xFF))
-        writer.append(0x02, bigEndian: m)
-        writer.append(0x03, data)
-        if let typesData = types?.toData() {
-            writer.append(0x04, typesData)
-        }
-        if let ts = sinceTimestamp {
-            writer.append(0x05, bigEndian: ts)
-        }
-        if let fid = fragmentIdFilter, let fidData = fid.data(using: .utf8) {
-            writer.append(0x06, fidData)
-        }
-        return writer.data
+        let nonEmptyTypes = types.flatMap { $0.rawValue != 0 ? $0.rawValue : nil }
+        let corePacket = BitChatCore.RequestSyncPacket(
+            p: UInt8(p & 0xFF),
+            m: m,
+            data: data,
+            typesRaw: nonEmptyTypes,
+            sinceTimestamp: sinceTimestamp,
+            fragmentIdFilter: fragmentIdFilter
+        )
+        return (try? BitChatCore.encodeRequestSync(packet: corePacket)) ?? Data()
     }
-    
+
     static func decode(from data: Data, maxAcceptBytes: Int = 1024) -> RequestSyncPacket? {
-        var reader = TLVReader(data, lengthWidth: .twoBytes)
-        var p: Int? = nil
-        var m: UInt32? = nil
-        var payload: Data? = nil
-        var types: SyncTypeFlags? = nil
-        var sinceTimestamp: UInt64? = nil
-        var fragmentIdFilter: String? = nil
-
-        loop: while true {
-            switch reader.next(allowTrailingHeaderRemainder: true) {
-            case .end:
-                break loop
-            case .malformed:
-                return nil
-            case .entry(let t, let v):
-                switch t {
-                case 0x01:
-                    if v.count == 1 { p = Int(v[v.startIndex]) }
-                case 0x02:
-                    if let parsed: UInt32 = v.readBigEndian() { m = parsed }
-                case 0x03:
-                    if v.count > maxAcceptBytes { return nil }
-                    payload = Data(v)
-                case 0x04:
-                    if let decoded = SyncTypeFlags.decode(Data(v)) {
-                        types = decoded
-                    }
-                case 0x05:
-                    if let parsed: UInt64 = v.readBigEndian() { sinceTimestamp = parsed }
-                case 0x06:
-                    // Same acceptance cap as the GCS payload; an oversized filter
-                    // is ignored rather than failing the whole request.
-                    if v.count <= maxAcceptBytes, let fid = String(data: v, encoding: .utf8) {
-                        fragmentIdFilter = fid
-                    }
-                default:
-                    break // forward compatible; ignore unknown TLVs
-                }
-            }
+        guard let decoded = try? BitChatCore.decodeRequestSync(data: data) else {
+            return nil
         }
-
-        guard let pp = p, let mm = m, let dd = payload, pp >= 1, pp <= GCSFilter.maxP, mm > 0 else { return nil }
-        return RequestSyncPacket(p: pp, m: mm, data: dd, types: types, sinceTimestamp: sinceTimestamp, fragmentIdFilter: fragmentIdFilter)
+        guard decoded.data.count <= maxAcceptBytes else {
+            return nil
+        }
+        let filteredFragmentIDs: String?
+        if let fid = decoded.fragmentIdFilter, fid.utf8.count <= maxAcceptBytes {
+            filteredFragmentIDs = fid
+        } else {
+            filteredFragmentIDs = nil
+        }
+        return RequestSyncPacket(
+            p: Int(decoded.p),
+            m: decoded.m,
+            data: decoded.data,
+            types: decoded.typesRaw.map(SyncTypeFlags.init(rawValue:)),
+            sinceTimestamp: decoded.sinceTimestamp,
+            fragmentIdFilter: filteredFragmentIDs
+        )
     }
 }

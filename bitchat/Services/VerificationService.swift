@@ -1,3 +1,4 @@
+import func BitChatCore.cryptoIsQrTimestampFresh
 import Foundation
 
 /// QR verification scaffolding: schema, signing, and basic challenge/response helpers.
@@ -145,8 +146,14 @@ final class VerificationService: @unchecked Sendable {
         guard let url = URL(string: urlString), let qr = VerificationQR.fromURL(url) else { return nil }
         // Freshness, in both directions: a future-dated timestamp must not
         // buy a QR a longer validity window than a fresh one gets.
-        let now = Date().timeIntervalSince1970
-        if abs(now - Double(qr.ts)) > maxAge { return nil }
+        guard maxAge.isFinite, maxAge >= 0,
+              cryptoIsQrTimestampFresh(
+                  qrTimestampSecs: qr.ts,
+                  nowSecs: Int64(Date().timeIntervalSince1970),
+                  maxSkewSecs: Int64(maxAge)
+              ) else {
+            return nil
+        }
         // Verify signature using embedded ed25519 signKey
         guard let sig = Data(hexString: qr.sigHex), let signKey = Data(hexString: qr.signKeyHex) else { return nil }
         guard let transport = currentTransport() else { return nil }

@@ -23,7 +23,7 @@ concurrency:
 jobs:
   periphery:
     name: Periphery scan
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 30
     # Blocking, like SwiftLint since #1646. The baseline (committed July 8)
     # has been stable across a month of merges — the "drop continue-on-error

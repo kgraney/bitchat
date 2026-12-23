@@ -1,3 +1,4 @@
+import BitChatCore
 import CommonCrypto
 import Darwin
 import Foundation
@@ -49,10 +50,7 @@ enum GCSFilter {
 
     // Derive P from FPR (~ 1 / 2^P)
     static func deriveP(targetFpr: Double) -> Int {
-        let f = max(0.000001, min(0.25, targetFpr))
-        // ceil(log2(1/f))
-        let p = Int(ceil(log2(1.0 / f)))
-        return max(1, p)
+        Int(BitChatCore.gcsDeriveP(targetFpr: targetFpr))
     }
 
     // Estimate max elements that fit in size bytes: bits per element ~= P + 2 (approx)
@@ -63,25 +61,9 @@ enum GCSFilter {
     }
 
     static func buildFilter(ids: [Data], maxBytes: Int, targetFpr: Double) -> Params {
-        let p = deriveP(targetFpr: targetFpr)
-        guard !ids.isEmpty else {
-            return Params(p: p, m: 1, data: Data(), includedCount: 0)
-        }
-
-        let cap = estimateMaxElements(sizeBytes: maxBytes, p: p)
-        let initialCount = min(ids.count, cap)
-        let range = max(1, hashRange(count: initialCount, p: p))
-        let fastMod = FastMod(modulo: range)
-
-        var allMapped = [UInt64](unsafeUninitializedCapacity: initialCount) { buf, initializedCount in
-            var digest = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
-            for i in 0..<initialCount {
-                let h = hash64UsingBuffer(ids[i], digest: &digest)
-                buf[i] = fastMod.bucket(forHash64: h)
-            }
-            initializedCount = initialCount
-        }
-        return buildFilterFromMapped(&allMapped, p: p, range: range, maxBytes: maxBytes)
+        let clampedMax = UInt32(max(0, min(maxBytes, Int(UInt32.max))))
+        let core = BitChatCore.gcsBuildFilter(ids: ids, maxBytes: clampedMax, targetFpr: targetFpr)
+        return Params(p: Int(core.p), m: core.m, data: core.data, includedCount: Int(core.includedCount))
     }
 
     static func buildFilter(precomputedHashes hashes: [UInt64], maxBytes: Int, targetFpr: Double) -> Params {
@@ -212,78 +194,8 @@ enum GCSFilter {
     }
 
     static func decodeToSortedSet(p: Int, m: UInt32, data: Data) -> [UInt64] {
-        // Reject out-of-range parameters rather than decoding garbage: callers
-        // treat the result as "peer has nothing" and fall back to sending data.
-        guard p >= 1, p <= maxP, m > 1, !data.isEmpty else { return [] }
-        return data.withUnsafeBytes { raw -> [UInt64] in
-            guard let base = raw.baseAddress else { return [] }
-            let totalBytes = raw.count
-            let bytes = base.assumingMemoryBound(to: UInt8.self)
-
-            let maxItems = max(1, (totalBytes &* 8) / (p &+ 1))
-            var values = [UInt64]()
-            values.reserveCapacity(min(maxItems, max(16, (totalBytes &* 8) / max(3, p &+ 2))))
-
-            var byteIndex = 0
-            var accBits: UInt64 = 0
-            var bitsAvailable = 0
-
-            @inline(__always)
-            func refill() {
-                if bitsAvailable == 0 && byteIndex &+ 8 <= totalBytes {
-                    accBits = raw.loadUnaligned(fromByteOffset: byteIndex, as: UInt64.self).bigEndian
-                    byteIndex &+= 8
-                    bitsAvailable = 64
-                    return
-                }
-                while bitsAvailable <= 56 && byteIndex < totalBytes {
-                    accBits = (accBits &<< 8) | UInt64(bytes[byteIndex])
-                    byteIndex &+= 1
-                    bitsAvailable &+= 8
-                }
-            }
-
-            refill()
-
-            var running: UInt64 = 0
-            let limit = UInt64(m)
-            let pShift = UInt64(p)
-            let remMask: UInt64 = (UInt64(1) &<< pShift) &- 1
-
-            while true {
-                // Read unary quotient q (count of 1-bits before terminating 0-bit)
-                var q: UInt64 = 0
-                while true {
-                    if bitsAvailable == 0 {
-                        refill()
-                        if bitsAvailable == 0 { return values }
-                    }
-                    let aligned = accBits &<< UInt64(64 &- bitsAvailable)
-                    let ones = (~aligned).leadingZeroBitCount
-                    if ones < bitsAvailable {
-                        bitsAvailable &-= (ones &+ 1)
-                        q &+= UInt64(ones)
-                        break
-                    }
-                    q &+= UInt64(bitsAvailable)
-                    bitsAvailable = 0
-                }
-
-                // Read p-bit remainder r
-                if bitsAvailable < p {
-                    refill()
-                    if bitsAvailable < p { return values }
-                }
-                bitsAvailable &-= p
-                let r = (accBits &>> UInt64(bitsAvailable)) & remMask
-
-                let x = (q &<< pShift) &+ r &+ 1
-                running &+= x
-                if running >= limit { break }
-                values.append(running)
-            }
-            return values
-        }
+        guard (1...maxP).contains(p), m > 1, !data.isEmpty else { return [] }
+        return BitChatCore.gcsDecodeToSortedSet(p: UInt8(p), m: m, data: data)
     }
 
     static func contains(sortedValues: [UInt64], candidate: UInt64) -> Bool {

@@ -15,13 +15,13 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(path: "../BitSecp256k1")
+        .package(path: "../BitChatCore")
     ],
     targets: [
         .target(
             name: "BitNostrCore",
             dependencies: [
-                .product(name: "BitSecp256k1", package: "BitSecp256k1")
+                .product(name: "BitChatCore", package: "BitChatCore")
             ],
             swiftSettings: [
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
@@ -31,7 +31,7 @@ let package = Package(
             name: "BitNostrCoreTests",
             dependencies: [
                 "BitNostrCore",
-                .product(name: "BitSecp256k1", package: "BitSecp256k1")
+                .product(name: "BitChatCore", package: "BitChatCore")
             ]
         )
     ],

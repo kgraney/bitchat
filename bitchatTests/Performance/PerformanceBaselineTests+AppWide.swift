@@ -6,8 +6,8 @@
 // optimization pass:
 // - Phase 1: Geohash integer bit-grid neighbors, Data(hexString:) decoding
 // - Phase 2: NostrEvent Schnorr verification, NIP-17/v2 DM decrypt with
-//   SharedKeyCache, XChaCha20-Poly1305 round-trip, NoiseCipherState
-//   encrypt/decrypt + 2048-bit circular replay window
+//   SharedKeyCache, XChaCha20-Poly1305 round-trip, NoiseSession
+//   encrypt/decrypt + 1024-packet replay window
 // - Phase 4: MessageRateLimiter steady-state O(1) LRU eviction at cap,
 //   UnifiedNotices.merge O(P + N) bridge dedup, PlaceFeedOrganizer.top O(N)
 //   precomputed scoring
@@ -138,19 +138,41 @@ extension PerformanceBaselineTests {
     }
 
     func testNoiseCipherAndReplayWindow() throws {
-        let key = SymmetricKey(data: Data((0..<32).map { UInt8($0 &+ 1) }))
         let plaintext = Data(repeating: 0xAB, count: 160)
         let messagesPerPass = 2_000
         var samples: [TimeInterval] = []
 
         measure {
-            let sender = NoiseCipherState(key: key, useExtractedNonce: true)
-            let receiver = NoiseCipherState(key: key, useExtractedNonce: true)
+            let keychain = MockKeychain()
+            let aliceKey = Curve25519.KeyAgreement.PrivateKey()
+            let bobKey = Curve25519.KeyAgreement.PrivateKey()
+            let sender = NoiseSession(
+                peerID: PeerID(publicKey: bobKey.publicKey.rawRepresentation),
+                role: .initiator,
+                keychain: keychain,
+                localStaticKey: aliceKey
+            )
+            let receiver = NoiseSession(
+                peerID: PeerID(publicKey: aliceKey.publicKey.rawRepresentation),
+                role: .responder,
+                keychain: keychain,
+                localStaticKey: bobKey
+            )
+            do {
+                let m1 = try sender.startHandshake()
+                let m2 = try receiver.processHandshakeMessage(m1)!
+                let m3 = try sender.processHandshakeMessage(m2)!
+                _ = try receiver.processHandshakeMessage(m3)
+            } catch {
+                XCTFail("Handshake failed: \(error)")
+                return
+            }
+
             var ok = 0
             let start = Date()
             for _ in 0..<messagesPerPass {
-                if let ct = try? sender.encrypt(plaintext: plaintext),
-                   let pt = try? receiver.decrypt(ciphertext: ct),
+                if let ct = try? sender.encrypt(plaintext),
+                   let pt = try? receiver.decrypt(ct),
                    pt.count == plaintext.count {
                     ok += 1
                 }

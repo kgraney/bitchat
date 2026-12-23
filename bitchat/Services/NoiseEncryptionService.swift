@@ -82,6 +82,7 @@
 /// - Background queue for CPU-intensive operations
 ///
 
+import BitChatCore
 import BitLogger
 import BitFoundation
 import Foundation
@@ -96,12 +97,12 @@ import CryptoKit
 final class NoiseEncryptionService: @unchecked Sendable {
     // Static identity key (persistent across sessions)
     private let staticIdentityKey: Curve25519.KeyAgreement.PrivateKey
-    let staticIdentityPublicKey: Curve25519.KeyAgreement.PublicKey
+    private let staticIdentityPublicKeyData: Data
     let usesEphemeralStaticIdentityKey: Bool
 
-    // Ed25519 signing key (persistent across sessions)
-    private let signingKey: Curve25519.Signing.PrivateKey
-    let signingPublicKey: Curve25519.Signing.PublicKey
+    // Ed25519 signing key (persistent across sessions, backed by BitChatCore)
+    private let signingSeed: Data
+    private let signingPublicKeyData: Data
     let usesEphemeralSigningKey: Bool
     
     // Session manager
@@ -227,23 +228,40 @@ final class NoiseEncryptionService: @unchecked Sendable {
             keyName: "noiseStaticKey",
             label: "identity",
             decode: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) },
-            generate: { Curve25519.KeyAgreement.PrivateKey() },
+            generate: {
+                if let kp = try? BitChatCore.cryptoGenerateX25519Keypair(),
+                   let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: kp.privateKey) {
+                    return key
+                }
+                return Curve25519.KeyAgreement.PrivateKey()
+            },
             rawBytes: { $0.rawRepresentation }
         )
         self.staticIdentityKey = loadedStatic.key
-        self.staticIdentityPublicKey = staticIdentityKey.publicKey
+        self.staticIdentityPublicKeyData = (try? BitChatCore.cryptoX25519DerivePublicKey(
+            privateKey: loadedStatic.key.rawRepresentation
+        )) ?? loadedStatic.key.publicKey.rawRepresentation
         self.usesEphemeralStaticIdentityKey = loadedStatic.isEphemeral
 
         let loadedSigning = Self.loadOrCreateIdentityKey(
             keychain: keychain,
             keyName: "ed25519SigningKey",
             label: "signing key",
-            decode: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0) },
-            generate: { Curve25519.Signing.PrivateKey() },
-            rawBytes: { $0.rawRepresentation }
+            decode: { seed in
+                let pub = try BitChatCore.cryptoEd25519DerivePublicKey(seed: seed)
+                return (seed: seed, publicKey: pub)
+            },
+            generate: {
+                if let kp = try? BitChatCore.cryptoGenerateEd25519Keypair() {
+                    return (seed: kp.privateKey, publicKey: kp.publicKey)
+                }
+                let fallback = Curve25519.Signing.PrivateKey()
+                return (seed: fallback.rawRepresentation, publicKey: fallback.publicKey.rawRepresentation)
+            },
+            rawBytes: { $0.seed }
         )
-        self.signingKey = loadedSigning.key
-        self.signingPublicKey = signingKey.publicKey
+        self.signingSeed = loadedSigning.key.seed
+        self.signingPublicKeyData = loadedSigning.key.publicKey
         self.usesEphemeralSigningKey = loadedSigning.isEphemeral
 
         // Initialize session manager
@@ -366,22 +384,22 @@ final class NoiseEncryptionService: @unchecked Sendable {
     
     /// Get our static public key for sharing
     func getStaticPublicKeyData() -> Data {
-        return staticIdentityPublicKey.rawRepresentation
+        staticIdentityPublicKeyData
     }
-    
+
     /// Get our signing public key for sharing
     func getSigningPublicKeyData() -> Data {
-        return signingPublicKey.rawRepresentation
+        signingPublicKeyData
     }
-    
+
     /// Get our identity fingerprint
     func getIdentityFingerprint() -> String {
-        staticIdentityPublicKey.rawRepresentation.sha256Fingerprint()
+        BitChatCore.publicKeyFingerprintHex(publicKey: staticIdentityPublicKeyData)
     }
-    
+
     /// Get peer's public key data
     func getPeerPublicKeyData(_ peerID: PeerID) -> Data? {
-        return sessionManager.getRemoteStaticKey(for: peerID.toShort())?.rawRepresentation
+        sessionManager.getRemoteStaticKey(for: peerID.toShort())?.rawRepresentation
     }
 
     // MARK: - Courier Envelopes (one-way Noise X)
@@ -393,47 +411,39 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// Encrypt a payload to a peer's known static key without an interactive
     /// handshake (Noise X pattern). Used for store-and-forward envelopes
     /// carried by couriers while the recipient is offline.
-    /// - Warning: One-way messages have no forward secrecy: a later compromise
-    ///   of the recipient's static key exposes envelopes captured in transit.
-    ///   Use established sessions whenever the peer is reachable.
     func sealCourierPayload(_ payload: Data, recipientStaticKey: Data) throws -> Data {
-        let remoteKey = try NoiseHandshakeState.validatePublicKey(recipientStaticKey)
-        let handshake = NoiseHandshakeState(
-            role: .initiator,
-            pattern: .X,
-            keychain: keychain,
-            localStaticKey: staticIdentityKey,
-            remoteStaticKey: remoteKey,
-            prologue: Self.courierPrologue
-        )
-        return try handshake.writeMessage(payload: payload)
+        guard BitChatCore.cryptoValidateX25519PublicKey(publicKey: recipientStaticKey) else {
+            throw NoiseError.invalidPublicKey
+        }
+        do {
+            return try BitChatCore.cryptoNoiseSealOneWayX(
+                senderStaticPrivateKey: staticIdentityKey.rawRepresentation,
+                recipientStaticPublicKey: recipientStaticKey,
+                prologue: Self.courierPrologue,
+                plaintext: payload
+            )
+        } catch let error as BitChatCore.CryptoError {
+            throw NoiseSession.mapCryptoError(error)
+        }
     }
 
     /// Decrypt a courier envelope addressed to our static key. Returns the
-    /// payload and the sender's authenticated static public key (the `ss`
-    /// DH in the X pattern binds the sender's identity to the ciphertext).
+    /// payload and the sender's authenticated static public key.
     func openCourierPayload(_ envelopeCiphertext: Data) throws -> (payload: Data, senderStaticKey: Data) {
-        let handshake = NoiseHandshakeState(
-            role: .responder,
-            pattern: .X,
-            keychain: keychain,
-            localStaticKey: staticIdentityKey,
-            prologue: Self.courierPrologue
-        )
-        let payload = try handshake.readMessage(envelopeCiphertext)
-        guard let senderKey = handshake.getRemoteStaticPublicKey() else {
-            throw NoiseError.missingKeys
+        do {
+            let opened = try BitChatCore.cryptoNoiseOpenOneWayX(
+                recipientStaticPrivateKey: staticIdentityKey.rawRepresentation,
+                prologue: Self.courierPrologue,
+                ciphertext: envelopeCiphertext
+            )
+            return (payload: opened.plaintext, senderStaticKey: opened.senderStaticPublicKey)
+        } catch let error as BitChatCore.CryptoError {
+            throw NoiseSession.mapCryptoError(error)
         }
-        return (payload: payload, senderStaticKey: senderKey.rawRepresentation)
     }
 
     // MARK: - One-Time Prekey Envelopes (forward-secret Noise X)
 
-    /// Domain separation for prekey-sealed envelopes: distinct from both the
-    /// interactive XX transcripts and static-sealed courier envelopes, bound
-    /// to both the specific prekey ID and the intended recipient's 32-byte
-    /// Noise static identity public key so a ciphertext cannot be replayed
-    /// against a different prekey or reflected to a different recipient (UKS).
     private static let prekeyProloguePrefix = Data("bitchat-prekey-v2".utf8)
 
     private static func prekeyPrologue(for prekeyID: UInt32, recipientStaticKey: Data) -> Data {
@@ -444,42 +454,27 @@ final class NoiseEncryptionService: @unchecked Sendable {
         return prologue
     }
 
-    /// Encrypt a payload to one of the recipient's gossiped one-time prekeys
-    /// (Noise X where the responder static is the prekey, not the identity
-    /// key). Unlike `sealCourierPayload`, this is forward secret: once the
-    /// recipient consumes the prekey and its grace window lapses, the private
-    /// key is deleted and captured ciphertext becomes undecryptable even if
-    /// the recipient's identity key is later compromised. The initiator's
-    /// static still rides inside (encrypted), and `recipientStaticKey` is mixed
-    /// into the Noise prologue to bind intended-recipient identity and prevent
-    /// cross-recipient reflection (UKS).
     func sealPrekeyPayload(
         _ payload: Data,
         recipientPrekey: PrekeyBundle.Prekey,
         recipientStaticKey: Data
     ) throws -> Data {
-        let remoteKey = try NoiseHandshakeState.validatePublicKey(recipientPrekey.publicKey)
-        _ = try NoiseHandshakeState.validatePublicKey(recipientStaticKey)
-        let handshake = NoiseHandshakeState(
-            role: .initiator,
-            pattern: .X,
-            keychain: keychain,
-            localStaticKey: staticIdentityKey,
-            remoteStaticKey: remoteKey,
-            prologue: Self.prekeyPrologue(for: recipientPrekey.id, recipientStaticKey: recipientStaticKey)
-        )
-        return try handshake.writeMessage(payload: payload)
+        guard BitChatCore.cryptoValidateX25519PublicKey(publicKey: recipientPrekey.publicKey),
+              BitChatCore.cryptoValidateX25519PublicKey(publicKey: recipientStaticKey) else {
+            throw NoiseError.invalidPublicKey
+        }
+        do {
+            return try BitChatCore.cryptoNoiseSealOneWayX(
+                senderStaticPrivateKey: staticIdentityKey.rawRepresentation,
+                recipientStaticPublicKey: recipientPrekey.publicKey,
+                prologue: Self.prekeyPrologue(for: recipientPrekey.id, recipientStaticKey: recipientStaticKey),
+                plaintext: payload
+            )
+        } catch let error as BitChatCore.CryptoError {
+            throw NoiseSession.mapCryptoError(error)
+        }
     }
 
-    /// Decrypt an envelope sealed to one of our one-time prekeys. When
-    /// `shouldConsume` returns true for the sender's authenticated static key,
-    /// the prekey is marked consumed (its private key survives a 48h grace
-    /// window for spray-and-wait redeliveries, then is deleted for good).
-    /// Returns the payload, the sender's authenticated static key (same
-    /// contract as `openCourierPayload`), and whether this open actually
-    /// retired the prekey — false for a redelivery of already-consumed mail
-    /// or when consumption is skipped — so the caller can re-gossip the
-    /// shrunken bundle only when it changed.
     func openPrekeyPayload(
         _ envelopeCiphertext: Data,
         prekeyID: UInt32,
@@ -488,25 +483,24 @@ final class NoiseEncryptionService: @unchecked Sendable {
         guard let prekeyPrivate = localPrekeys.privateKey(for: prekeyID) else {
             throw NoiseEncryptionError.unknownPrekey
         }
-        let handshake = NoiseHandshakeState(
-            role: .responder,
-            pattern: .X,
-            keychain: keychain,
-            localStaticKey: prekeyPrivate,
-            prologue: Self.prekeyPrologue(
-                for: prekeyID,
-                recipientStaticKey: staticIdentityPublicKey.rawRepresentation
+        let opened: BitChatCore.OpenedOneWayMessage
+        do {
+            opened = try BitChatCore.cryptoNoiseOpenOneWayX(
+                recipientStaticPrivateKey: prekeyPrivate.rawRepresentation,
+                prologue: Self.prekeyPrologue(
+                    for: prekeyID,
+                    recipientStaticKey: staticIdentityPublicKeyData
+                ),
+                ciphertext: envelopeCiphertext
             )
-        )
-        let payload = try handshake.readMessage(envelopeCiphertext)
-        guard let senderKey = handshake.getRemoteStaticPublicKey() else {
-            throw NoiseError.missingKeys
+        } catch let error as BitChatCore.CryptoError {
+            throw NoiseSession.mapCryptoError(error)
         }
-        let senderStaticKey = senderKey.rawRepresentation
+        let senderStaticKey = opened.senderStaticPublicKey
         let consumedPrekey = shouldConsume(senderStaticKey)
             ? localPrekeys.markConsumed(prekeyID)
             : false
-        return (payload: payload, senderStaticKey: senderStaticKey, consumedPrekey: consumedPrekey)
+        return (payload: opened.plaintext, senderStaticKey: senderStaticKey, consumedPrekey: consumedPrekey)
     }
 
     /// Current signed prekey bundle for gossip, minting the initial batch on
@@ -559,57 +553,28 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// Sign data with our Ed25519 signing key
     func signData(_ data: Data) -> Data? {
         do {
-            let signature = try signingKey.signature(for: data)
-            return signature
+            return try BitChatCore.cryptoEd25519Sign(seed: signingSeed, message: data)
         } catch {
             SecureLogger.error(error, context: "Failed to sign data")
             return nil
         }
     }
-    
+
     /// Verify signature with a peer's Ed25519 public key
     func verifySignature(_ signature: Data, for data: Data, publicKey: Data) -> Bool {
-        do {
-            let signingPublicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
-            return signingPublicKey.isValidSignature(signature, for: data)
-        } catch {
-            SecureLogger.error(error, context: "Failed to verify signature")
-            return false
-        }
+        BitChatCore.cryptoEd25519Verify(publicKey: publicKey, message: data, signature: signature)
     }
 
     // MARK: - Packet Signing/Verification
-    
-    /// Sign a BitchatPacket using the noise private key
-    func signPacket(_ packet: BitchatPacket) -> BitchatPacket? {
-        // Create canonical packet bytes for signing
-        guard let packetData = packet.toBinaryDataForSigning() else {
-            return nil
-        }
 
-        // Sign with the noise private key (converted to Ed25519 for signing)
-        guard let signature = signData(packetData) else {
-            return nil
-        }
-        
-        // Return new packet with signature
-        var signedPacket = packet
-        signedPacket.signature = signature
-        return signedPacket
+    /// Sign a BitchatPacket using the Ed25519 signing key via `BitChatCore`
+    func signPacket(_ packet: BitFoundation.BitchatPacket) -> BitFoundation.BitchatPacket? {
+        packet.signed(withEd25519Seed: signingSeed)
     }
-    
-    /// Verify a BitchatPacket signature using the provided public key
-    func verifyPacketSignature(_ packet: BitchatPacket, publicKey: Data) -> Bool {
-        guard let signature = packet.signature else {
-            return false
-        }
-        
-        // Create canonical packet bytes for verification (without signature)
-        // For noise public keys, we need to derive the Ed25519 key for verification
-        // This assumes the noise key can be used for Ed25519 signing
-        return packet.signingPreimagesForVerification().contains {
-            verifySignature(signature, for: $0, publicKey: publicKey)
-        }
+
+    /// Verify a BitchatPacket signature using the provided Ed25519 public key via `BitChatCore`
+    func verifyPacketSignature(_ packet: BitFoundation.BitchatPacket, publicKey: Data) -> Bool {
+        packet.verifySignature(ed25519PublicKey: publicKey)
     }
 
     

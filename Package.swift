@@ -17,6 +17,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "localPackages/Arti"),
+        .package(path: "localPackages/BitChatCore"),
         .package(path: "localPackages/BitFoundation"),
         .package(path: "localPackages/BitLogger"),
         .package(path: "localPackages/BitNostrCore"),
@@ -26,6 +27,7 @@ let package = Package(
         .executableTarget(
             name: "bitchat",
             dependencies: [
+                .product(name: "BitChatCore", package: "BitChatCore"),
                 .product(name: "BitSecp256k1", package: "BitSecp256k1"),
                 .product(name: "BitNostrCore", package: "BitNostrCore"),
                 .product(name: "BitFoundation", package: "BitFoundation"),
@@ -61,6 +63,7 @@ let package = Package(
             name: "bitchatTests",
             dependencies: [
                 "bitchat",
+                .product(name: "BitChatCore", package: "BitChatCore"),
                 .product(name: "BitFoundation", package: "BitFoundation"),
                 .product(name: "BitNostrCore", package: "BitNostrCore")
             ],
@@ -74,10 +77,6 @@ let package = Package(
             ],
             resources: [
                 .process("Localization"),
-                // Only the vector fixture: declaring the whole "Noise"
-                // directory would claim its .swift test files as resources
-                // and silently drop them from compilation.
-                .process("Noise/NoiseTestVectors.json"),
                 // Frozen envelopes produced by the released iOS (733098bb)
                 // and Android (b7f0b33d) private-DM implementations; prove
                 // receive compatibility independently of the local generator.

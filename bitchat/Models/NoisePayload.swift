@@ -6,36 +6,68 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitChatCore
 import Foundation
 
-/// Helper to create typed Noise payloads
+extension NoisePayloadType {
+    func toCore() -> BitChatCore.NoisePayloadType {
+        switch self {
+        case .privateMessage: return .privateMessage
+        case .readReceipt: return .readReceipt
+        case .delivered: return .delivered
+        case .groupInvite: return .groupInvite
+        case .groupKeyUpdate: return .groupKeyUpdate
+        case .voiceFrame: return .voiceFrame
+        case .privateFile: return .privateFile
+        case .authenticatedPeerState: return .authenticatedPeerState
+        case .nostrRouteExchange: return .nostrRouteExchange
+        case .uwbHandshake: return .uwbHandshake
+        case .wifiBulkOffer: return .wifiBulkOffer
+        case .wifiBulkAccept: return .wifiBulkAccept
+        case .verifyChallenge: return .verifyChallenge
+        case .verifyResponse: return .verifyResponse
+        case .vouch: return .vouch
+        }
+    }
+
+    init(core: BitChatCore.NoisePayloadType) {
+        switch core {
+        case .privateMessage: self = .privateMessage
+        case .readReceipt: self = .readReceipt
+        case .delivered: self = .delivered
+        case .groupInvite: self = .groupInvite
+        case .groupKeyUpdate: self = .groupKeyUpdate
+        case .voiceFrame: self = .voiceFrame
+        case .privateFile: self = .privateFile
+        case .authenticatedPeerState: self = .authenticatedPeerState
+        case .nostrRouteExchange: self = .nostrRouteExchange
+        case .uwbHandshake: self = .uwbHandshake
+        case .wifiBulkOffer: self = .wifiBulkOffer
+        case .wifiBulkAccept: self = .wifiBulkAccept
+        case .verifyChallenge: self = .verifyChallenge
+        case .verifyResponse: self = .verifyResponse
+        case .vouch: self = .vouch
+        }
+    }
+}
+
+/// Helper to create typed Noise payloads delegating wire encoding/decoding to `BitChatCore`.
 struct NoisePayload {
     let type: NoisePayloadType
     let data: Data
-    
+
     /// Encode payload with type prefix
     func encode() -> Data {
-        var encoded = Data()
-        encoded.append(type.rawValue)
-        encoded.append(data)
-        return encoded
+        BitChatCore.encodeNoisePayload(
+            payload: BitChatCore.NoisePayload(payloadType: type.toCore(), data: data)
+        )
     }
-    
+
     /// Decode payload from data
     static func decode(_ data: Data) -> NoisePayload? {
-        // Ensure we have at least 1 byte for the type
-        guard !data.isEmpty else {
+        guard let decoded = try? BitChatCore.decodeNoisePayload(data: data) else {
             return nil
         }
-        
-        // Safely get the first byte
-        let firstByte = data[data.startIndex]
-        guard let type = NoisePayloadType.decoded(rawValue: firstByte) else {
-            return nil
-        }
-        
-        // Create a proper Data copy (not a subsequence) for thread safety
-        let payloadData = data.count > 1 ? Data(data.dropFirst()) : Data()
-        return NoisePayload(type: type, data: payloadData)
+        return NoisePayload(type: NoisePayloadType(core: decoded.payloadType), data: decoded.data)
     }
 }
