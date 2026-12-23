@@ -27,7 +27,7 @@ concurrency:
 jobs:
   test:
     name: Run Swift Tests
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     # A hung test must fail fast, not hold a runner for GitHub's 360-minute
     # default (observed: intermittent app-suite hangs starving the queue).
     # The long steps carry tighter individual bounds (5-minute test watchdog,
@@ -203,7 +203,7 @@ jobs:
   # Arti slice.
   ios-build:
     name: Build Release (${{ matrix.name }})
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 25
 
     strategy:
@@ -265,7 +265,7 @@ jobs:
             archs="arm64 x86_64"
             only_active="NO"
           else
-            archs="arm64"
+            archs="$(uname -m)"
             only_active="YES"
           fi
           xcodebuild -project bitchat.xcodeproj \
@@ -289,7 +289,7 @@ jobs:
             archs="arm64 x86_64"
             only_active="NO"
           else
-            archs="arm64"
+            archs="$(uname -m)"
             only_active="YES"
           fi
           xcodebuild -project bitchat.xcodeproj \
@@ -306,12 +306,13 @@ jobs:
         if: matrix.target == 'macos'
         run: |
           set -o pipefail
+          host_arch="$(uname -m)"
           xcodebuild -project bitchat.xcodeproj \
             -scheme "bitchat (macOS)" \
             -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' \
+            -destination "platform=macOS,arch=$host_arch" \
             -derivedDataPath .DerivedData/macos-tests \
-            ARCHS='arm64' \
+            ARCHS="$host_arch" \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             -onlyUsePackageVersionsFromResolvedFile \
@@ -324,10 +325,11 @@ jobs:
         if: matrix.target == 'macos'
         run: |
           set -o pipefail
+          host_arch="$(uname -m)"
           xcodebuild -project bitchat.xcodeproj \
             -scheme "bitchat (macOS)" \
             -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' \
+            -destination "platform=macOS,arch=$host_arch" \
             -derivedDataPath .DerivedData/macos-tests \
             -enableCodeCoverage NO \
             -parallel-testing-enabled NO \
@@ -350,7 +352,7 @@ jobs:
   # Tests).
   ios-tests:
     name: Run iOS simulator tests
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 20
 
     steps:
