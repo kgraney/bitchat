@@ -1,3 +1,4 @@
+import BitChatCore
 import BitNostrCore
 import BitSecp256k1
 import Foundation
@@ -39,28 +40,37 @@ struct NostrIdentity: Codable {
     
     /// Generate a new Nostr identity
     static func generate() throws -> NostrIdentity {
-        // Generate Schnorr key for Nostr
-        let schnorrKey = try BitSecp256k1.SchnorrPrivateKey()
-        let xOnlyPubkey = schnorrKey.xonlyPublicKey
-        let npub = try Bech32.encode(hrp: "npub", data: xOnlyPubkey)
-        
+        let kp = try BitChatCore.nostrGenerateKeypair()
+        guard let privateKey = Data(hexString: kp.privateKeyHex),
+              let xOnlyPubkey = Data(hexString: kp.publicKeyHex) else {
+            throw NostrError.cryptographicFailure
+        }
+        let npub = try BitChatCore.nostrEncodeNpub(pubkeyBytes: xOnlyPubkey)
+
         return NostrIdentity(
-            privateKey: schnorrKey.dataRepresentation,
+            privateKey: privateKey,
             publicKey: xOnlyPubkey, // Store x-only public key
             npub: npub,
             createdAt: Date()
         )
     }
-    
+
     /// Initialize from existing private key data
     init(privateKeyData: Data) throws {
-        let schnorrKey = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: privateKeyData)
-        let xOnlyPubkey = schnorrKey.xonlyPublicKey
-        
+        guard privateKeyData.count == 32 else {
+            throw NostrError.cryptographicFailure
+        }
+        let pubkeyHex = try BitChatCore.nostrDerivePublicKeyHex(
+            privateKeyHex: NostrEventCrypto.lowercaseHex(privateKeyData)
+        )
+        guard let xOnlyPubkey = Data(hexString: pubkeyHex) else {
+            throw NostrError.cryptographicFailure
+        }
+
         self.privateKey = privateKeyData
         self.publicKey = xOnlyPubkey
-        self.npub = try Bech32.encode(hrp: "npub", data: xOnlyPubkey)
-        self.publicKeyHex = xOnlyPubkey.hexEncodedString()
+        self.npub = try BitChatCore.nostrEncodeNpub(pubkeyBytes: xOnlyPubkey)
+        self.publicKeyHex = pubkeyHex
     }
     
     /// Get Schnorr signing key for Nostr event signatures

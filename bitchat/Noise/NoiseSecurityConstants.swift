@@ -14,7 +14,7 @@ enum NoiseSecurityConstants {
     static let maxMessageSize = 65535 // 64KB as per Noise spec
 
     /// The extracted transport nonce (4 bytes) and Poly1305 tag (16 bytes)
-    /// added by `NoiseCipherState` around every transport plaintext.
+    /// added by `BitChatCore` Noise transport encryption around every plaintext.
     static let transportCiphertextOverhead = 20
 
     /// Private files are an explicit BitChat extension to the ordinary Noise

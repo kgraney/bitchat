@@ -8,6 +8,7 @@
 
 import struct Foundation.Data
 import struct Foundation.CharacterSet
+private import BitChatCore
 
 public struct PeerID: Equatable, Hashable, Sendable {
     enum Constants {
@@ -185,7 +186,7 @@ public extension PeerID {
 public extension PeerID {
     /// Derive the stable 16-hex peer ID from a Noise static public key
     init(publicKey: Data) {
-        self.init(knownPrefix: .empty, lowercaseBare: publicKey.sha256PrefixHex(bytes: 8))
+        self.init(knownPrefix: .empty, lowercaseBare: BitChatCore.shortPeerIdHex(publicKey: publicKey))
     }
 
     /// Returns a 16-hex short peer ID derived from a 64-hex Noise public key if needed
@@ -249,7 +250,7 @@ public extension PeerID {
             return Data(hexString: bare)
         }
         if len == Constants.maxIDLength, let keyData = Data(hexString: bare) {
-            return keyData.sha256PrefixBytes(8)
+            return BitChatCore.shortPeerIdBytes(publicKey: keyData)
         }
         // Fallback for odd prefixed / non-standard hex shapes (e.g. "0x..." padded)
         if prefix == .empty, let direct = Data(hexString: bare) {

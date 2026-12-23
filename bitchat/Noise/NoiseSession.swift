@@ -6,11 +6,38 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitLogger
-import Foundation
-import CryptoKit
+import BitChatCore
 import BitFoundation
+import BitLogger
+import CryptoKit
+import Foundation
 import os
+
+enum NoiseRole {
+    case initiator
+    case responder
+
+    fileprivate func toCore() -> BitChatCore.NoiseRole {
+        switch self {
+        case .initiator: return .initiator
+        case .responder: return .responder
+        }
+    }
+}
+
+enum NoiseError: Error {
+    case uninitializedCipher
+    case invalidCiphertext
+    case handshakeComplete
+    case handshakeNotComplete
+    case missingLocalStaticKey
+    case missingKeys
+    case invalidMessage
+    case authenticationFailure
+    case invalidPublicKey
+    case replayDetected
+    case nonceExceeded
+}
 
 enum NoiseSessionState: Equatable {
     case uninitialized
@@ -32,19 +59,20 @@ struct NoiseManagedHandshakeFailure: Error {
     let underlying: Error
 }
 
+/// Thin Swift facade over `BitChatCore.NoiseSession` (`Noise_XX_25519_ChaChaPoly_SHA256`
+/// with 4-byte BE extracted transport nonces and 1024-packet RFC 6479 replay protection).
 class NoiseSession: @unchecked Sendable {
     let peerID: PeerID
     let role: NoiseRole
-    private let keychain: KeychainManagerProtocol
     private var state: NoiseSessionState = .uninitialized
-    private var handshakeState: NoiseHandshakeState?
-    private var sendCipher: NoiseCipherState?
-    private var receiveCipher: NoiseCipherState?
+    private var coreSession: BitChatCore.NoiseSession?
 
-    // Lifecycle & security limits (confined to sessionQueue)
-    private var messageCount: UInt64 = 0
+    // Lifecycle tracking
     private var sessionStartTime = Date()
     private var lastActivityTime = Date()
+    #if DEBUG
+    private var debugMessageCountOverride: UInt64?
+    #endif
 
     // Keys
     private let localStaticKey: Curve25519.KeyAgreement.PrivateKey
@@ -56,157 +84,193 @@ class NoiseSession: @unchecked Sendable {
     init(
         peerID: PeerID,
         role: NoiseRole,
-        keychain: KeychainManagerProtocol,
+        keychain _: KeychainManagerProtocol,
         localStaticKey: Curve25519.KeyAgreement.PrivateKey,
         remoteStaticKey: Curve25519.KeyAgreement.PublicKey? = nil
     ) {
         self.peerID = peerID
         self.role = role
-        self.keychain = keychain
         self.localStaticKey = localStaticKey
         self.remoteStaticPublicKey = remoteStaticKey
+    }
+
+    private func makeCoreSession(nowMs: UInt64) throws -> BitChatCore.NoiseSession {
+        do {
+            return try BitChatCore.NoiseSession.newXx(
+                role: role.toCore(),
+                localStaticPrivateKey: localStaticKey.rawRepresentation,
+                expectedRemotePeerId: nil,
+                nowMs: nowMs
+            )
+        } catch let error as BitChatCore.CryptoError {
+            throw Self.mapCryptoError(error)
+        }
+    }
+
+    private static func nowMillis(for date: Date) -> UInt64 {
+        UInt64(max(0, Int64((date.timeIntervalSince1970 * 1000.0).rounded())))
+    }
+
+    static func mapCryptoError(_ error: BitChatCore.CryptoError) -> Error {
+        switch error {
+        case .InvalidState:
+            return NoiseSessionError.invalidState
+        case .NotEstablished:
+            return NoiseSessionError.notEstablished
+        case .PeerIdentityMismatch:
+            return NoiseSessionError.peerIdentityMismatch
+        case .SessionExpired:
+            return NoiseSecurityError.sessionExpired
+        case .SessionExhausted:
+            return NoiseSecurityError.sessionExhausted
+        case .MessageTooLarge:
+            return NoiseSecurityError.messageTooLarge
+        case .ReplayDetected:
+            return NoiseError.replayDetected
+        case .InvalidCiphertext:
+            return NoiseError.invalidCiphertext
+        case .NonceExceeded:
+            return NoiseError.nonceExceeded
+        case .DecryptionFailed:
+            return NoiseError.authenticationFailure
+        case .WeakPublicKey, .InvalidKeyLength:
+            return NoiseError.invalidPublicKey
+        case .HandshakeFailed, .InvalidSignature, .CryptographicFailure:
+            return NoiseError.invalidMessage
+        }
     }
 
     // MARK: - Handshake
 
     func startHandshake() throws -> Data {
-        return try sessionLock.withLock {
+        try sessionLock.withLock {
             guard case .uninitialized = state else {
                 throw NoiseSessionError.invalidState
             }
 
-            // For XX pattern, we don't need remote static key upfront
-            handshakeState = NoiseHandshakeState(
-                role: role,
-                pattern: .XX,
-                keychain: keychain,
-                localStaticKey: localStaticKey,
-                remoteStaticKey: nil
-            )
-
-            state = .handshaking
-
-            // Only initiator writes the first message
-            if role == .initiator {
-                guard let handshake = handshakeState else {
-                    throw NoiseSessionError.invalidState
-                }
-                let message = try handshake.writeMessage()
+            let now = Date()
+            let nowMs = Self.nowMillis(for: now)
+            let core = try makeCoreSession(nowMs: nowMs)
+            do {
+                let message = try core.startHandshake(nowMs: nowMs)
+                coreSession = core
+                state = .handshaking
+                sessionStartTime = now
+                lastActivityTime = now
                 return message
-            } else {
-                // Responder doesn't send first message in XX pattern
-                return Data()
+            } catch let error as BitChatCore.CryptoError {
+                throw Self.mapCryptoError(error)
             }
         }
     }
 
     func processHandshakeMessage(_ message: Data) throws -> Data? {
-        return try sessionLock.withLock {
+        try sessionLock.withLock {
             SecureLogger.debug("NoiseSession[\(peerID)]: Processing handshake message, current state: \(state), role: \(role)")
 
-            // Initialize handshake state if needed (for responders)
+            let now = Date()
+            let nowMs = Self.nowMillis(for: now)
+
             if state == .uninitialized && role == .responder {
-                handshakeState = NoiseHandshakeState(
-                    role: role,
-                    pattern: .XX,
-                    keychain: keychain,
-                    localStaticKey: localStaticKey,
-                    remoteStaticKey: nil
-                )
+                let core = try makeCoreSession(nowMs: nowMs)
+                coreSession = core
                 state = .handshaking
+                sessionStartTime = now
+                lastActivityTime = now
                 SecureLogger.debug("NoiseSession[\(peerID)]: Initialized handshake state for responder")
             }
 
-            guard case .handshaking = state, let handshake = handshakeState else {
+            guard case .handshaking = state, let core = coreSession else {
                 throw NoiseSessionError.invalidState
             }
 
-            // Process incoming message
-            _ = try handshake.readMessage(message)
-            SecureLogger.debug("NoiseSession[\(peerID)]: Read handshake message, checking if complete")
-
-            // Check if handshake is complete
-            if handshake.isHandshakeComplete() {
-                try completeHandshake(handshake)
-                return nil
-            } else {
-                // Generate response
-                let response = try handshake.writeMessage()
-                SecureLogger.debug("NoiseSession[\(peerID)]: Generated handshake response of size \(response.count)")
-
-                // Check if handshake is complete after writing
-                if handshake.isHandshakeComplete() {
-                    try completeHandshake(handshake)
-                }
-
-                return response
+            let response: Data?
+            do {
+                response = try core.processHandshakeMessage(message: message, nowMs: nowMs)
+            } catch let error as BitChatCore.CryptoError {
+                throw Self.mapCryptoError(error)
             }
-        }
-    }
 
-    private func completeHandshake(_ handshake: NoiseHandshakeState) throws {
-        let (send, receive, _) = try handshake.getTransportCiphers(useExtractedNonce: true)
-        sendCipher = send
-        receiveCipher = receive
-        remoteStaticPublicKey = handshake.getRemoteStaticPublicKey()
-        state = .established
-        handshakeState = nil
-        SecureLogger.debug("NoiseSession[\(peerID)]: Handshake complete, transitioning to established")
-        SecureLogger.info(.handshakeCompleted(peerID: peerID.id))
+            if core.isEstablished() {
+                if let remoteBytes = core.remoteStaticPublicKey() {
+                    remoteStaticPublicKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: remoteBytes)
+                }
+                state = .established
+                sessionStartTime = now
+                lastActivityTime = now
+                SecureLogger.debug("NoiseSession[\(peerID)]: Handshake complete, transitioning to established")
+                SecureLogger.info(.handshakeCompleted(peerID: peerID.id))
+            }
+
+            return response
+        }
     }
 
     // MARK: - Transport
 
     func encrypt(_ plaintext: Data) throws -> Data {
-        return try sessionLock.withLock {
+        try sessionLock.withLock {
             let now = Date()
             if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
             }
-            if messageCount >= NoiseSecurityConstants.maxMessagesPerSession {
+            #if DEBUG
+            if let overrideCount = debugMessageCountOverride,
+               overrideCount >= NoiseSecurityConstants.maxMessagesPerSession {
                 throw NoiseSecurityError.sessionExhausted
             }
+            #endif
 
-            // Ordinary Noise messages keep the protocol ceiling. Finalized media
-            // is the sole typed-payload extension and remains under the framed-file
-            // cap enforced again at the service and file-decoder layers.
             let isPrivateFile = NoisePayloadType.isPrivateFile(rawValue: plaintext.first)
                 && NoiseSecurityValidator.validatePrivateFileMessageSize(plaintext)
             guard NoiseSecurityValidator.validateMessageSize(plaintext) || isPrivateFile else {
                 throw NoiseSecurityError.messageTooLarge
             }
 
-            guard case .established = state, let cipher = sendCipher else {
+            guard case .established = state, let core = coreSession else {
                 throw NoiseSessionError.notEstablished
             }
 
-            let encrypted = try cipher.encrypt(plaintext: plaintext)
-            messageCount += 1
+            let encrypted: Data
+            do {
+                encrypted = try core.encrypt(plaintext: plaintext, nowMs: Self.nowMillis(for: now))
+            } catch let error as BitChatCore.CryptoError {
+                throw Self.mapCryptoError(error)
+            }
+
+            #if DEBUG
+            if let overrideCount = debugMessageCountOverride {
+                debugMessageCountOverride = overrideCount &+ 1
+            }
+            #endif
             lastActivityTime = now
             return encrypted
         }
     }
 
     func decrypt(_ ciphertext: Data) throws -> Data {
-        return try sessionLock.withLock {
+        try sessionLock.withLock {
             let now = Date()
             if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
             }
 
-            // The payload type is encrypted, so a large candidate can only be
-            // bounded here; `NoiseEncryptionService.decrypt` authenticates it and
-            // then requires the resulting type to be `.privateFile`.
             guard NoiseSecurityValidator.validateCiphertextSize(ciphertext)
                     || NoiseSecurityValidator.validatePrivateFileCiphertextSize(ciphertext) else {
                 throw NoiseSecurityError.messageTooLarge
             }
 
-            guard case .established = state, let cipher = receiveCipher else {
+            guard case .established = state, let core = coreSession else {
                 throw NoiseSessionError.notEstablished
             }
 
-            let decrypted = try cipher.decrypt(ciphertext: ciphertext)
+            let decrypted: Data
+            do {
+                decrypted = try core.decrypt(ciphertext: ciphertext, nowMs: Self.nowMillis(for: now))
+            } catch let error as BitChatCore.CryptoError {
+                throw Self.mapCryptoError(error)
+            }
+
             lastActivityTime = now
             return decrypted
         }
@@ -214,38 +278,34 @@ class NoiseSession: @unchecked Sendable {
 
     func needsRenegotiation() -> Bool {
         sessionLock.withLock {
-            let messageThreshold = UInt64(Double(NoiseSecurityConstants.maxMessagesPerSession) * 0.9)
-            if messageCount >= messageThreshold {
-                return true
-            }
-
             let now = Date()
+            #if DEBUG
+            if let overrideCount = debugMessageCountOverride {
+                let messageThreshold = UInt64(Double(NoiseSecurityConstants.maxMessagesPerSession) * 0.9)
+                if overrideCount >= messageThreshold {
+                    return true
+                }
+            }
+            #endif
+
             if now.timeIntervalSince(lastActivityTime) > NoiseSecurityConstants.sessionTimeout {
                 return true
             }
-
-            // A session that never goes idle keeps refreshing lastActivityTime forever,
-            // so check sessionStartTime at 90% of sessionTimeout to give the periodic
-            // rekey check room to rotate keys before encrypt/decrypt start throwing
-            // sessionExpired.
             if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout * 0.9 {
                 return true
             }
-
-            return false
+            return coreSession?.needsRenegotiation(nowMs: Self.nowMillis(for: now)) ?? false
         }
     }
 
     // MARK: - State Management
 
     func getState() -> NoiseSessionState {
-        return sessionLock.withLock {
-            return state
-        }
+        sessionLock.withLock { state }
     }
 
     func isEstablished() -> Bool {
-        return sessionLock.withLock {
+        sessionLock.withLock {
             if case .established = state {
                 return true
             }
@@ -254,26 +314,20 @@ class NoiseSession: @unchecked Sendable {
     }
 
     func getRemoteStaticPublicKey() -> Curve25519.KeyAgreement.PublicKey? {
-        return sessionLock.withLock {
-            return remoteStaticPublicKey
-        }
+        sessionLock.withLock { remoteStaticPublicKey }
     }
 
     func reset() {
         sessionLock.withLock {
             let wasEstablished = state == .established
             state = .uninitialized
-            handshakeState = nil
-            messageCount = 0
+            coreSession = nil
             let now = Date()
             sessionStartTime = now
             lastActivityTime = now
-
-            // Clear sensitive cipher states
-            sendCipher?.clearSensitiveData()
-            receiveCipher?.clearSensitiveData()
-            sendCipher = nil
-            receiveCipher = nil
+            #if DEBUG
+            debugMessageCountOverride = nil
+            #endif
 
             if wasEstablished {
                 SecureLogger.info(.sessionExpired(peerID: peerID.id))
@@ -291,7 +345,7 @@ class NoiseSession: @unchecked Sendable {
 
     func setMessageCountForTesting(_ count: UInt64) {
         sessionLock.withLock {
-            messageCount = count
+            debugMessageCountOverride = count
         }
     }
 

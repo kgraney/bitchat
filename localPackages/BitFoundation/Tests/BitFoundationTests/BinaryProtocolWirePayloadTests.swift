@@ -23,7 +23,7 @@ struct BinaryProtocolWirePayloadTests {
         try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x42, count: 32))
     }
 
-    /// A realistic UTF-8 message > 100 bytes that Apple's CompressionUtil will
+    /// A realistic UTF-8 message > 100 bytes that `BitChatCore` will
     /// always compress, so a foreign DEFLATE stream or uncompressed frame
     /// would diverge if re-encoded from the decoded payload alone.
     private static let compressiblePayload = Data(
@@ -39,13 +39,25 @@ struct BinaryProtocolWirePayloadTests {
     func foreignCompressedPayloadPreservesWireBytesAndSignatureOnVerifyAndRelay(version: UInt8) throws {
         let signingKey = try Self.makeSigningKey()
         let payload = Self.compressiblePayload
-        #expect(CompressionUtil.shouldCompress(payload))
-        let appleCompressed = try #require(CompressionUtil.compress(payload))
+        let nativeProbe = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Self.senderID,
+            recipientID: nil,
+            timestamp: Self.fixedTimestamp,
+            payload: payload,
+            signature: nil,
+            ttl: 0,
+            version: version
+        )
+        let nativeFrame = try #require(BinaryProtocol.encode(nativeProbe, padding: false))
+        #expect(nativeFrame[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed != 0)
 
         // Wrap payload in a raw-DEFLATE stored block (BFINAL=1, BTYPE=00):
-        // valid DEFLATE that inflates to `payload` but never matches Apple's encoder.
+        // valid DEFLATE that inflates to `payload` but never matches native compression.
         let foreignCompressed = Self.rawDeflateStoredBlocks(payload)
-        #expect(foreignCompressed != appleCompressed)
+        let nativeCompressedStart = (version == 2 ? 16 : 14) + BinaryProtocol.senderIDSize + (version == 2 ? 4 : 2)
+        let nativeCompressed = Data(nativeFrame.dropFirst(nativeCompressedStart))
+        #expect(foreignCompressed != nativeCompressed)
 
         let unsignedForeign = Self.buildWireFrame(
             version: version,
@@ -126,8 +138,18 @@ struct BinaryProtocolWirePayloadTests {
     func uncompressedCompressiblePayloadStaysUncompressedOnVerifyAndRelay(version: UInt8) throws {
         let signingKey = try Self.makeSigningKey()
         let payload = Self.compressiblePayload
-        #expect(CompressionUtil.shouldCompress(payload))
-        #expect(CompressionUtil.compress(payload) != nil)
+        let nativeProbe = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Self.senderID,
+            recipientID: nil,
+            timestamp: Self.fixedTimestamp,
+            payload: payload,
+            signature: nil,
+            ttl: 0,
+            version: version
+        )
+        let nativeFrame = try #require(BinaryProtocol.encode(nativeProbe, padding: false))
+        #expect(nativeFrame[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed != 0)
 
         let unsignedUncompressed = Self.buildWireFrame(
             version: version,

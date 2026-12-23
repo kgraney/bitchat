@@ -15,12 +15,14 @@ let package = Package(
         )
     ],
     dependencies: [
+        .package(path: "../BitChatCore"),
         .package(path: "../BitLogger")
     ],
     targets: [
         .target(
             name: "BitFoundation",
             dependencies: [
+                .product(name: "BitChatCore", package: "BitChatCore"),
                 .product(name: "BitLogger", package: "BitLogger")
             ],
             path: "Sources",
@@ -31,7 +33,10 @@ let package = Package(
         ),
         .testTarget(
             name: "BitFoundationTests",
-            dependencies: ["BitFoundation"],
+            dependencies: [
+                "BitFoundation",
+                .product(name: "BitChatCore", package: "BitChatCore")
+            ]
         )
     ],
     swiftLanguageModes: [.v5]

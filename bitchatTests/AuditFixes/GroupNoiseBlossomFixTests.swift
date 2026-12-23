@@ -625,12 +625,7 @@ struct GroupNoiseBlossomFixTests {
 
         // Craft spoofed >32-byte handshake frames (including a valid X25519 ephemeral point + payload,
         // 64-byte XX msg3 size, and 96-byte XX msg2 size).
-        let spoofInitiator = NoiseHandshakeState(
-            role: .initiator,
-            pattern: .XX,
-            keychain: MockKeychain()
-        )
-        let spoofed33ByteFrame = try spoofInitiator.writeMessage(payload: Data([0xFF]))
+        let spoofed33ByteFrame = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation + Data([0xFF])
         #expect(spoofed33ByteFrame.count == 33)
 
         for bogusFrame in [

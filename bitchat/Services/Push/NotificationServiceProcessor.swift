@@ -9,8 +9,8 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitChatCore
 import BitNostrCore
-import BitSecp256k1
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -1358,10 +1358,12 @@ enum NotificationServiceProcessor {
     ) -> DecryptedPushDM? {
         guard ciphertext.utf8.count <= maxCiphertextBytes,
               let ephemeralPubData = hexData(ephemeralPubkeyHex), ephemeralPubData.count == 32,
-              let ownKey = try? BitSecp256k1.SchnorrPrivateKey(dataRepresentation: recipientPrivateKey) else {
+              recipientPrivateKey.count == 32,
+              let ownPubHex = try? BitChatCore.nostrDerivePublicKeyHex(
+                  privateKeyHex: Self.lowercaseHex(recipientPrivateKey)
+              ) else {
             return nil
         }
-        let ownPubHex = Self.lowercaseHex(ownKey.xonlyPublicKey)
         let outerIsLegacy = ciphertext.hasPrefix("v2:")
 
         // Layer 1: Gift Wrap (kind 1059) -> Seal (kind 13)

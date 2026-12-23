@@ -1,4 +1,5 @@
 import Foundation
+private import BitChatCore
 
 /// Feature capabilities a peer advertises in its announce packet.
 ///
@@ -50,22 +51,12 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.
     public func encoded() -> Data {
-        var value = rawValue
-        var bytes = Data()
-        repeat {
-            bytes.append(UInt8(truncatingIfNeeded: value))
-            value >>= 8
-        } while value != 0
-        return bytes
+        BitChatCore.encodePeerCapabilities(rawValue: rawValue)
     }
 
     /// Accepts any length; bytes beyond the low 64 bits are ignored for
     /// forward compatibility.
     public init(encoded data: Data) {
-        var value: UInt64 = 0
-        for (index, byte) in data.prefix(8).enumerated() {
-            value |= UInt64(byte) << (8 * index)
-        }
-        self.init(rawValue: value)
+        self.init(rawValue: BitChatCore.decodePeerCapabilities(data: data))
     }
 }

@@ -1,7 +1,4 @@
 import BitNostrCore
-import BitLogger
-import BitSecp256k1
-import CryptoKit
 #if canImport(Darwin)
 import Darwin
 #endif
